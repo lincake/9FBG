@@ -14,7 +14,8 @@ from .storage import SessionWriter, clean
 from .capture_setup import SETUP_POLICY, setup_allows_trial
 from .timed_wrench import timed_settings
 from .force_target_wrench import ForceTargetWrenchMixin, force_target_settings
-from .no_contact import (NO_CONTACT_POINT_ID, NO_CONTACT_QUALITY_VERSION, CONTACT_LABEL_VERSION,
+from .no_contact import (NO_CONTACT_POINT_ID, NO_CONTACT_SPECTRUM_LABEL, NO_CONTACT_SPECTRUM_QUALITY_VERSION,
+                         NO_CONTACT_QUALITY_VERSION, CONTACT_LABEL_VERSION,
                          is_no_contact_trial, validate_no_contact_trial)
 from .peak_drift_capture import compact, RECORDING_SCHEMA, CAPTURE_MODES
 
@@ -100,18 +101,22 @@ def _identity(frame):
     return epoch, value
 
 
-def _context(context, *, stable=False, spectrum_only=False):
+def _context(context, *, stable=False, spectrum_only=False, force_optional=False):
     tracker = context.get("tracker", context)
     frame, force = context.get("frame") or {}, context.get("force") or {}
     optical = next((item for item in context.get("devices", []) if item.get("wavelength_axis") or item.get("sdk_status_raw")), {})
     optical_connected = context.get("optical_connected", optical.get("connected", False))
     optical_epoch = context.get("optical_epoch", context.get("optical_stream_epoch", frame.get("stream_epoch")))
     force_epoch = context.get("force_epoch", context.get("force_stream_epoch", force.get("stream_epoch")))
-    if context.get("mode") != "hardware" or context.get("running") is not True or optical_connected is not True or context.get("force_connected") is not True:
-        raise ValueError("实验需要实际设备的光谱与 PX6D 两路实时连接")
-    if not optical_epoch or not force_epoch or (not spectrum_only and tracker.get("display_stale") is True) or force.get("stale") is True or force.get("valid") is False:
-        raise ValueError("实验需要两路新鲜有效的采集时段，不能使用旧值")
-    if (not spectrum_only and _finite(tracker.get("display_age_ms")) and tracker["display_age_ms"] > 1000) or _finite(force.get("age_ms")) and force["age_ms"] > 250:
+    if (context.get("mode") != "hardware" or context.get("running") is not True or optical_connected is not True
+            or not force_optional and context.get("force_connected") is not True):
+        raise ValueError("光谱无接触采集需要真实光谱设备连接" if force_optional else "实验需要实际设备的光谱与 PX6D 两路实时连接")
+    if not optical_epoch or (not force_optional and not force_epoch) or (not spectrum_only and tracker.get("display_stale") is True):
+        raise ValueError("实验需要新鲜有效的光谱采集时段" if force_optional else "实验需要两路新鲜有效的采集时段，不能使用旧值")
+    if not force_optional and (force.get("stale") is True or force.get("valid") is False):
+        raise ValueError("PX6D 源帧无效或已过期")
+    if (not spectrum_only and _finite(tracker.get("display_age_ms")) and tracker["display_age_ms"] > 1000
+            or not force_optional and _finite(force.get("age_ms")) and force["age_ms"] > 250):
         raise ValueError("实验采集帧已过期")
     if stable and (_peaks(tracker) is None or tracker.get("reference_pending") is True):
         raise ValueError("请先取得稳定有效的 9 个固定编号光栅")
@@ -119,8 +124,9 @@ def _context(context, *, stable=False, spectrum_only=False):
     config = context.get("config_version", tracker.get("config_version"))
     if not algorithm or not config:
         raise ValueError("实验必须保留提峰算法与配置版本")
-    return {"optical_epoch": optical_epoch, "force_epoch": force_epoch, "algorithm_version": algorithm,
-            "config_version": config, "reference_version": tracker.get("reference_version", 0)}
+    return {"optical_epoch": optical_epoch, "force_epoch": None if force_optional else force_epoch,
+            "algorithm_version": algorithm, "config_version": config,
+            "reference_version": tracker.get("reference_version", 0)}
 
 
 def _settings(settings):
@@ -156,6 +162,17 @@ def _settings(settings):
     value.setdefault("force_sign", 1)
     value["force_direction_confirmed"] = value.get("force_direction_confirmed") is True
     value["coordinates_confirmed"] = value.get("coordinates_confirmed", value.get("point_grid_confirmed")) is True
+    spectrum_only_no_contact = value.get("acquisition_protocol") == "no_contact_spectrum_v1"
+    if spectrum_only_no_contact:
+        if value.get("capture_mode", "full_spectrum") != "full_spectrum":
+            raise ValueError("仅光谱无接触采集当前只支持全谱模式")
+        value.update(capture_mode="full_spectrum", input_kind="delta_S", guided_acquisition=True,
+                     automatic_unloaded_recovery_required=False,
+                     no_contact_quality_schema="no_contact_spectrum_quality_v1",
+                     no_contact_spectrum_criteria={"minimum_recording_s": .64,
+                                                   "minimum_no_contact_spectra": 16,
+                                                   "minimum_raw_valid_ratio": .95,
+                                                   "maximum_spectrum_gap_ms": 1000})
     value.setdefault("max_force_N", 3)
     if not _finite(value["max_force_N"]) or value["max_force_N"] <= 0:
         raise ValueError("法向力记录范围 max_force_N 必须为有限正数")
@@ -167,7 +184,7 @@ def _settings(settings):
     if type(repetitions) is not int or not 1 <= repetitions <= 999:
         raise ValueError("每点合格重复次数必须为 1～999 的整数")
     value["repetitions_per_point"] = repetitions
-    if value["guided_acquisition"] and value.get("acquisition_protocol") not in {"timed_wrench_v1", "force_target_wrench_v1"}:
+    if value["guided_acquisition"] and value.get("acquisition_protocol") not in {"timed_wrench_v1", "force_target_wrench_v1", "no_contact_spectrum_v1"}:
         if value["max_force_N"] != 3:
             raise ValueError("引导式采集当前使用固定 3 N 目标")
         value["guided_criteria"] = deepcopy(GUIDED_CRITERIA)
@@ -242,8 +259,12 @@ class ExperimentManager(ForceTargetWrenchMixin):
             if self.running or self.writer and not self.writer.closed:
                 raise ValueError("请先结束当前实验会话")
             checked = _settings(settings)
-            timed = checked.get("acquisition_protocol") in {"timed_wrench_v1", "force_target_wrench_v1"}
-            active = _context(context, stable=not timed, spectrum_only=timed)
+            protocol = checked.get("acquisition_protocol")
+            spectrum_no_contact = protocol == "no_contact_spectrum_v1"
+            timed = protocol in {"timed_wrench_v1", "force_target_wrench_v1"}
+            active = _context(context, stable=not timed and not spectrum_no_contact,
+                              spectrum_only=timed or spectrum_no_contact,
+                              force_optional=spectrum_no_contact)
             self.settings, self.context = checked, active
             audit = {key: deepcopy(context.get(key)) for key in ("devices", "tracker", "tracker_config")}
             audit["optical_preprocessing"] = deepcopy((context.get("frame") or {}).get("preprocessing"))
@@ -275,7 +296,7 @@ class ExperimentManager(ForceTargetWrenchMixin):
             self._guided = {"enabled": enabled, "step": "select_point", "last_quality": None, "force_N": 0, "preload": None,
                             "accepted_by_point": {point["id"]: 0 for point in checked["point_grid"]},
                             "attempts_by_point": {point["id"]: 0 for point in checked["point_grid"]}}
-            if checked.get("acquisition_protocol") == "force_target_wrench_v1":
+            if checked.get("acquisition_protocol") in {"force_target_wrench_v1", "no_contact_spectrum_v1"}:
                 self._guided["accepted_by_point"][NO_CONTACT_POINT_ID] = 0
                 self._guided["attempts_by_point"][NO_CONTACT_POINT_ID] = 0
             self._guided_rounds = {}
@@ -496,11 +517,11 @@ class ExperimentManager(ForceTargetWrenchMixin):
             self._require_running()
             if self.trial_id:
                 raise ValueError("活动试次内不能切换实验点位")
-            if point_id not in {point["id"] for point in self.settings["point_grid"]}:
-                if point_id != NO_CONTACT_POINT_ID:
-                    raise ValueError("实验点位不在本会话的 25 点网格内")
-                if self.settings.get("acquisition_protocol") != "force_target_wrench_v1":
-                    raise ValueError("无接触标签使用合力目标＋手动结束采集协议")
+            if (point_id not in {point["id"] for point in self.settings["point_grid"]}
+                    and point_id != NO_CONTACT_POINT_ID):
+                raise ValueError("实验点位不在本会话的 25 点网格内")
+            if point_id == NO_CONTACT_POINT_ID and self.settings.get("acquisition_protocol") not in {"force_target_wrench_v1", "no_contact_spectrum_v1"}:
+                raise ValueError("无接触标签仅供无接触采集协议使用")
             self.point_id = point_id
             if self._timed.get("enabled"):
                 self._timed_select_point(point_id)
@@ -517,6 +538,32 @@ class ExperimentManager(ForceTargetWrenchMixin):
     def baseline_request(self, unloaded_confirmed, context):
         with self.lock:
             self._require_running()
+            if self.settings.get("acquisition_protocol") == "no_contact_spectrum_v1":
+                if unloaded_confirmed is not True or self.point_id != NO_CONTACT_POINT_ID:
+                    raise ValueError("仅光谱无接触采集须先确认无接触并选择无接触标签")
+                if self.trial_id:
+                    raise ValueError("活动试次内不能重新建立光谱参考")
+                current = _context(context, spectrum_only=True, force_optional=True)
+                self._same_context(current)
+                self._baseline_number += 1
+                self.baseline = {"baseline_id": f"B{self._baseline_number:04d}",
+                                 "point_id": NO_CONTACT_POINT_ID, "status": "collecting", "ready": False,
+                                 "used": False, "unloaded_confirmed": True,
+                                 "trigger": "manual_unloaded_spectrum_confirmation",
+                                 "quality_version": "no_contact_spectrum_quality_v1",
+                                 "force_zero": None, "force_noise_axes": None, "force_epoch": None,
+                                 "optical_epoch": current["optical_epoch"],
+                                 "algorithm_version": current["algorithm_version"],
+                                 "config_version": current["config_version"],
+                                 "previous_reference_version": current["reference_version"],
+                                 "reference_version": current["reference_version"]}
+                self._baselines[self.baseline["baseline_id"]] = self.baseline
+                self._timed["spectra"], self._timed["spectra_seen"] = [], set()
+                self.phase = "unloaded"
+                self._guided["step"] = "calibrating"
+                self.baseline["requested_monotonic_ns"] = self._transition(
+                    "unloaded_spectrum_confirmation", unloaded_confirmed=True)
+                return self.snapshot()
             if unloaded_confirmed is not True:
                 raise ValueError("请明确确认接触棒已移开且当前无载")
             if self.trial_id:
@@ -549,6 +596,18 @@ class ExperimentManager(ForceTargetWrenchMixin):
             raise ValueError("设备采集时段、提峰算法或配置已改变，请结束后创建新实验会话")
 
     def _baseline_ready(self):
+        if self.settings.get("acquisition_protocol") == "no_contact_spectrum_v1":
+            baseline = self.baseline
+            samples = self._timed["spectra"]
+            if (baseline.get("status") == "collecting" and len(samples) >= 12
+                    and samples[-1]["stamp"] - samples[0]["stamp"] >= 400_000_000):
+                effective = max(time.perf_counter_ns(), samples[-1]["stamp"])
+                reference = self._timed_reference(samples, baseline["baseline_id"], effective)
+                self._timed_assign_reference(baseline, reference)
+                baseline.update(status="ready", ready=True, used=False, effective_monotonic_ns=effective)
+                self._guided["step"] = "ready"
+                self._transition("spectrum_only_reference_ready", baseline=deepcopy(baseline))
+            return
         if self._timed.get("enabled"):
             return self._timed_baseline_ready()
         if self.baseline.get("status") == "collecting" and self.baseline.get("lambda0_nm") is not None and self.baseline.get("force_zero") is not None:
@@ -557,9 +616,130 @@ class ExperimentManager(ForceTargetWrenchMixin):
                 self._guided["step"] = "ready"
             self._transition("baseline_ready", baseline=deepcopy(self.baseline))
 
+    def _spectrum_no_contact_trial(self, action, context):
+        if action == "start":
+            if self.trial_id or self.point_id != NO_CONTACT_POINT_ID:
+                raise ValueError("请先选择无接触标签，并确保没有活动试次")
+            current = _context(context, spectrum_only=True, force_optional=True)
+            self._same_context(current)
+            if not self.baseline.get("ready") or self.baseline.get("used"):
+                raise ValueError("请先明确确认无接触并建立有效全谱参考")
+            self._trial_number += 1
+            trial_id = f"T{self._trial_number:04d}"
+            self.trial_id = trial_id
+            self.baseline["used"] = True
+            self.phase = "no_contact"
+            started = self._transition("spectrum_no_contact_trial_start", baseline=deepcopy(self.baseline),
+                                       sample_label="no_contact_spectrum_only", operator_confirmed=True)
+            self._trials[trial_id] = {"trial_id": trial_id, "point_id": NO_CONTACT_POINT_ID,
+                                      "sample_label": NO_CONTACT_SPECTRUM_LABEL,
+                                      "sample_label_version": "no_contact_spectrum_label_v1",
+                                      "capture_origin": "spectrum_only_no_force",
+                                      "baseline_id": self.baseline["baseline_id"], "status": "active",
+                                      "manual_mark": [], "guided": True, "acquisition_protocol": "no_contact_spectrum_v1",
+                                      "criteria_version": NO_CONTACT_SPECTRUM_QUALITY_VERSION}
+            self.phase = "no_contact"
+            self._spectrum_negative_state = {"start_ns": started, "last_ns": None,
+                                             "raw": 0, "valid": 0, "seen": set(), "faults": set()}
+            self._guided["step"] = "no_contact"
+            self._guided["attempts_by_point"][NO_CONTACT_POINT_ID] += 1
+            return self.snapshot()
+        if action == "abort":
+            if not self.trial_id:
+                raise ValueError("当前没有活动试次")
+            self._finish_spectrum_no_contact(aborted=True, reason="操作员中止无接触光谱采集")
+            return self.snapshot()
+        if action == "finish":
+            can_finish, reason = self._spectrum_no_contact_finish_permission()
+            if not can_finish:
+                raise ValueError(reason)
+            self._finish_spectrum_no_contact(aborted=False)
+            return self.snapshot()
+        raise ValueError("仅光谱无接触采集只允许开始、结束或中止")
+
+    def _spectrum_no_contact_finish_permission(self):
+        state = getattr(self, "_spectrum_negative_state", None)
+        if not self.running or not self.trial_id or not state or self.phase != "no_contact":
+            return False, "当前没有活动的仅光谱无接触采集"
+        if state["faults"]:
+            return False, "全谱质量故障，须中止并重采"
+        rules = self.settings["no_contact_spectrum_criteria"]
+        duration = ((state["last_ns"] - state["start_ns"]) / 1e9
+                    if state["last_ns"] is not None else 0)
+        if state["valid"] < rules["minimum_no_contact_spectra"] or duration < rules["minimum_recording_s"]:
+            return False, f"请继续记录无接触全谱，至少 {rules['minimum_no_contact_spectra']} 帧且不少于 {rules['minimum_recording_s']:g} 秒"
+        if state["valid"] / max(1, state["raw"]) < rules["minimum_raw_valid_ratio"]:
+            return False, "有效全谱比例不足，继续记录或中止重采"
+        return True, None
+
+    def _finish_spectrum_no_contact(self, *, aborted, reason=None):
+        state = self._spectrum_negative_state
+        trial = self._trials[self.trial_id]
+        duration = ((state["last_ns"] - state["start_ns"]) / 1e9
+                    if state["last_ns"] is not None else 0)
+        reasons = sorted(state["faults"])
+        if reason:
+            reasons.append(reason)
+        rules = self.settings["no_contact_spectrum_criteria"]
+        if (not state["valid"] or duration < rules["minimum_recording_s"]
+                or state["valid"] < rules["minimum_no_contact_spectra"]
+                or state["valid"] / max(1, state["raw"]) < rules["minimum_raw_valid_ratio"]):
+            reasons.append("有效无接触全谱时长、帧数或比例不足")
+        quality = {"accepted": not aborted and not reasons, "reasons": reasons,
+                   "criteria_version": NO_CONTACT_SPECTRUM_QUALITY_VERSION,
+                   "acquisition_protocol": "no_contact_spectrum_v1",
+                   "metrics": {"sample_label": NO_CONTACT_SPECTRUM_LABEL,
+                               "capture_origin": "spectrum_only_no_force",
+                               "operator_confirmed": True,
+                               "recording_started_monotonic_ns": state["start_ns"],
+                               "finish_requested_monotonic_ns": state["last_ns"],
+                               "no_contact_recorded_duration_s": duration,
+                               "no_contact_raw_spectra": state["valid"],
+                               "raw_spectra": state["raw"],
+                               "raw_valid_ratio": state["valid"] / max(1, state["raw"]),
+                               "minimum_label_policy": "six_axis_not_collected_no_force_gate",
+                               "force_frames": 0, "six_axis_labels": "not_collected",
+                               "physical_accuracy_qualified": False}}
+        trial.update(status="aborted" if aborted else "completed", bad=not quality["accepted"],
+                     criteria_version="no_contact_spectrum_quality_v1", quality=quality,
+                     data_end_monotonic_ns=state["last_ns"] or state["start_ns"])
+        self.counts["trials_aborted" if aborted or not quality["accepted"] else "trials_completed"] += 1
+        self._guided["last_quality"] = deepcopy(quality)
+        if quality["accepted"]:
+            self._guided["accepted_by_point"][NO_CONTACT_POINT_ID] += 1
+        self._transition("spectrum_no_contact_quality", completed_trial_id=self.trial_id,
+                         quality=deepcopy(quality), checkpoint_saved=True)
+        self.trial_id, self.phase = None, "idle"
+        self.baseline = {"status": "required", "ready": False}
+        self._guided["step"] = "round_complete" if quality["accepted"] else "retry"
+        self._transition("next_baseline_required")
+
+    def _spectrum_no_contact_source(self, frame, row):
+        state = getattr(self, "_spectrum_negative_state", None)
+        if not state or not self.trial_id or self.settings.get("acquisition_protocol") != "no_contact_spectrum_v1":
+            return
+        stamp = _stamp(frame)
+        sample = spectrum(frame)
+        state["raw"] += 1
+        if (sample is None or stamp is None or frame.get("stream_epoch") != self.context["optical_epoch"]
+                or sample["axis_id"] != self.baseline.get("spectral_axis_id")):
+            state["faults"].add("无接触全谱帧无效或采集轴/时段改变")
+            return
+        key = identity(frame)
+        if key in state["seen"] or state["last_ns"] is not None and stamp <= state["last_ns"]:
+            state["faults"].add("无接触全谱帧身份重复或时间回退")
+            return
+        state["seen"].add(key)
+        if state["last_ns"] is not None and stamp - state["last_ns"] > self.settings["no_contact_criteria"]["maximum_spectrum_gap_ms"] * 1e6:
+            state["faults"].add("无接触全谱帧连续性中断")
+        state["last_ns"] = stamp
+        state["valid"] += 1
+
     def trial(self, action, context):
         with self.lock:
             self._require_running()
+            if self.settings.get("acquisition_protocol") == "no_contact_spectrum_v1":
+                return self._spectrum_no_contact_trial(action, context)
             if self._timed.get("enabled"):
                 current = _context(context, spectrum_only=True) if action == "start" else None
                 return self._timed_trial(action, current)
@@ -910,6 +1090,33 @@ class ExperimentManager(ForceTargetWrenchMixin):
             self._guided_finish(state, at_ns=self._guided_boundary(stamp))
 
     def _guided_snapshot(self):
+        if self.settings.get("acquisition_protocol") == "no_contact_spectrum_v1":
+            guided = deepcopy(self._guided)
+            guided.update(enabled=True, protocol="no_contact_spectrum_v1",
+                          accepted_by_point=deepcopy(self._guided["accepted_by_point"]),
+                          attempts_by_point=deepcopy(self._guided["attempts_by_point"]),
+                          no_contact_accepted=self._guided["accepted_by_point"].get(NO_CONTACT_POINT_ID, 0),
+                          no_contact_attempts=self._guided["attempts_by_point"].get(NO_CONTACT_POINT_ID, 0),
+                          total_accepted=0, total_required=25*self.settings["repetitions_per_point"],
+                          progress_percent=0, point_progress_percent=None, force_progress_percent=0,
+                          last_quality=deepcopy(self._guided.get("last_quality")),
+                          complete=False, physical_accuracy_qualified=False)
+            baseline = self.baseline or {}
+            ready = baseline.get("ready") is True
+            if self.phase == "no_contact" and self.trial_id:
+                valid = self._spectrum_negative_state["valid"]
+                raw = self._spectrum_negative_state["raw"]
+                duration = ((self._spectrum_negative_state["last_ns"] - self._spectrum_negative_state["start_ns"])/1e9
+                            if self._spectrum_negative_state["last_ns"] else 0)
+                can_finish = (not self._spectrum_negative_state["faults"] and valid >= 16 and duration >= .64
+                              and valid/max(1, raw) >= .95)
+                reason = None if can_finish else "请继续记录有效无接触全谱；无接触协议不使用六轴标签覆盖门槛"
+            else:
+                can_finish, reason = False, ""
+            guided.update(step=self._guided["step"], message=("保持无接触，正在记录原始全谱" if self.phase == "no_contact" else "仅光谱无接触采集"),
+                          can_finish=can_finish, finish_block_reason=reason,
+                          spectrum_only=True, capture_note=None)
+            return guided
         if self._timed.get("enabled"):
             value = self._timed_snapshot()
             if compact(self.settings):
@@ -965,6 +1172,41 @@ class ExperimentManager(ForceTargetWrenchMixin):
             self._transition("manual_mark", reason=reason)
             return self.snapshot()
 
+    def _spectrum_no_contact_source(self, frame, row):
+        from .timed_wrench import identity, spectrum
+        baseline = self.baseline
+        sample = spectrum(frame)
+        stamp = _stamp(frame)
+        if baseline.get("status") == "collecting" and sample and stamp is not None and stamp >= baseline["requested_monotonic_ns"]:
+            if sample["identity"] in self._timed["spectra_seen"]:
+                return
+            self._timed["spectra_seen"].add(sample["identity"])
+            samples = self._timed["spectra"]
+            if samples and (stamp <= samples[-1]["stamp"] or sample["axis_id"] != samples[0]["axis_id"]):
+                baseline.update(status="invalid", ready=False, reason="无接触参考全谱轴或时间不连续")
+            else:
+                samples.append(sample)
+                self._baseline_ready()
+            return
+        trial = self._trials.get(self.trial_id) if self.trial_id else None
+        state = getattr(self, "_spectrum_negative_state", None)
+        if not trial or state is None or trial.get("acquisition_protocol") != "no_contact_spectrum_v1":
+            return
+        state["raw"] += 1
+        if (sample is None or stamp is None or frame.get("stream_epoch") != self.context["optical_epoch"]
+                or sample["axis_id"] != baseline.get("spectral_axis_id")):
+            state["faults"].add("无接触全谱帧无效或采集轴/时段改变")
+            return
+        key = identity(frame)
+        if key in state["seen"] or state["last_ns"] is not None and stamp <= state["last_ns"]:
+            state["faults"].add("无接触全谱帧身份重复或时间回退")
+            return
+        if state["last_ns"] is not None and stamp-state["last_ns"] > self.settings["no_contact_spectrum_criteria"]["maximum_spectrum_gap_ms"] * 1e6:
+            state["faults"].add("无接触全谱帧间断超过 1000 ms")
+            return
+        state["seen"].add(key)
+        state["last_ns"], state["valid"] = stamp, state["valid"]+1
+
     def on_spectrum(self, frame):
         with self.lock:
             if not self.running or self._drift_beyond_stop(frame):
@@ -982,6 +1224,8 @@ class ExperimentManager(ForceTargetWrenchMixin):
                 row["source_phase"] = row.get("phase")
                 row.update(annotation, experiment=annotation)
                 self._submit("raw_spectra", row)
+                if self.settings.get("acquisition_protocol") == "no_contact_spectrum_v1":
+                    self._spectrum_no_contact_source(frame, row)
                 if self.settings.get("input_kind") == "delta_lambda_9":
                     self._drift_last_spectrum_ns = max(self._drift_last_spectrum_ns, _stamp(frame) or 0)
                 if self._timed.get("enabled"):
@@ -1012,6 +1256,11 @@ class ExperimentManager(ForceTargetWrenchMixin):
                 if self._timed.get("enabled"):
                     self._timed_before_source(frame)
                 annotation = self._annotation(stamp)
+                if self.settings.get("acquisition_protocol") == "no_contact_spectrum_v1":
+                    annotation.update(phase="force_observation_only", eligible=False)
+                    row = {**deepcopy(frame), **annotation, "source_phase": frame.get("phase"), "experiment": annotation}
+                    self._submit("raw_force", row)
+                    return True
                 self._submit("raw_force", {**deepcopy(frame), **annotation, "source_phase": frame.get("phase"), "experiment": annotation})
                 if annotation["eligible"] and frame.get("stream_epoch") != self.context["force_epoch"]:
                     self.baseline.update(status="invalid", ready=False)
@@ -1246,6 +1495,7 @@ def _session_summary(manifest):
     guided = settings.get("guided_acquisition") is True
     timed = settings.get("acquisition_protocol") == "timed_wrench_v1"
     force_target = settings.get("acquisition_protocol") == "force_target_wrench_v1"
+    spectrum_only = settings.get("acquisition_protocol") == "no_contact_spectrum_v1"
     repetitions = settings.get("repetitions_per_point", 3)
     if type(repetitions) is not int or not 1 <= repetitions <= 999:
         repetitions = 3
@@ -1260,7 +1510,9 @@ def _session_summary(manifest):
     drift_trial_reason = None
     drift_criteria = settings.get("force_target_wrench_criteria")
     drift_criteria = drift_criteria if isinstance(drift_criteria, dict) else {}
-    no_contact_count = accepted_no_contact_count = 0
+    no_contact_count = accepted_no_contact_count = spectrum_only_no_contact_count = 0
+    accepted_no_contact_duration_s = 0.0
+    spectrum_only_no_contact_duration_s = 0.0
     for trial in trials:
         quality = trial.get("quality") if isinstance(trial.get("quality"), dict) else {}
         trial_guided = guided or trial.get("guided") is True or force_target
@@ -1269,12 +1521,30 @@ def _session_summary(manifest):
         accepted = (trial.get("status") == "completed" and not trial.get("bad") and not trial.get("manual_mark")
                     and (not trial_guided or (quality.get("accepted") is True
                                              and quality.get("criteria_version") in supported_quality)))
-        no_contact = is_no_contact_trial(trial)
-        if no_contact:
+        spectrum_only_negative = (spectrum_only and trial.get("capture_origin") == "spectrum_only_no_force"
+                                  and trial.get("sample_label") == NO_CONTACT_SPECTRUM_LABEL)
+        no_contact = is_no_contact_trial(trial) or spectrum_only_negative
+        if spectrum_only_negative:
+            spectrum_only_no_contact_count += 1
+            spectrum_quality = trial.get("quality") if isinstance(trial.get("quality"), dict) else {}
+            spectrum_metrics = spectrum_quality.get("metrics") if isinstance(spectrum_quality.get("metrics"), dict) else {}
+            spectrum_accepted = (trial.get("status") == "completed" and not trial.get("bad")
+                                 and not trial.get("manual_mark")
+                                 and spectrum_quality.get("criteria_version") == NO_CONTACT_SPECTRUM_QUALITY_VERSION
+                                 and spectrum_quality.get("accepted") is True
+                                 and spectrum_metrics.get("capture_origin") == "spectrum_only_no_force")
+            accepted = spectrum_accepted
+            if spectrum_accepted:
+                spectrum_only_no_contact_duration_s += spectrum_metrics["no_contact_recorded_duration_s"]
+        elif no_contact:
             no_contact_count += 1
             try:
-                validate_no_contact_trial(trial, settings.get("no_contact_criteria") or {})
+                no_contact_metrics = validate_no_contact_trial(trial, settings.get("no_contact_criteria") or {})
                 accepted = force_target
+                if accepted:
+                    duration = no_contact_metrics.get("no_contact_recorded_duration_s")
+                    if type(duration) in (int, float) and math.isfinite(duration) and duration >= 0:
+                        accepted_no_contact_duration_s += duration
             except (ValueError, TypeError, KeyError):
                 accepted = False
             accepted_no_contact_count += int(accepted)
@@ -1291,7 +1561,9 @@ def _session_summary(manifest):
                                and metrics.get("preload_contact_detected") is False
                                and _finite(recorded) and recorded >= 2
                                and type(prompt) is int and prompt > 0)
-            if no_contact:
+            if spectrum_only_negative:
+                drift_candidate = False
+            elif no_contact:
                 drift_candidate = accepted and type(prompt) is int and prompt > 0
             if drift_candidate and settings.get("input_kind") == "delta_lambda_9":
                 count = metrics.get("nine_fbg_preload_valid_frames")
@@ -1323,6 +1595,7 @@ def _session_summary(manifest):
                                           and settings["finger_id"].startswith("诊断0.4.2_"))
     complete = manifest.get("complete") is True
     drift_available = bool(complete and not diagnostic and accepted_count > 0 and drift_candidate_count == accepted_count)
+    spectral_only_available = bool(spectrum_only and complete and not diagnostic and spectrum_only_no_contact_count > 0)
     spectral_available = bool(not compact(settings) and complete and not diagnostic and accepted_count > 0)
     drift_reason = (None if drift_available else "会话尚未完整保存" if not complete else
                     "诊断会话不参与训练" if diagnostic else "会话没有合格轮次" if not accepted_count else
@@ -1331,6 +1604,9 @@ def _session_summary(manifest):
     return {"summary_schema": "session_summary_v1", "data_id": settings.get("data_id") if isinstance(settings.get("data_id"), str) else "", "trial_count": len(trials),
             "accepted_trial_count": accepted_count, "rejected_trial_count": rejected_count,
             "no_contact_trial_count": no_contact_count, "accepted_no_contact_trial_count": accepted_no_contact_count,
+            "accepted_no_contact_duration_s": accepted_no_contact_duration_s, "no_contact_goal_s": 86400,
+            "spectrum_only_no_contact_trial_count": spectrum_only_no_contact_count,
+            "spectrum_only_no_contact_duration_s": spectrum_only_no_contact_duration_s,
             "no_contact_label": NO_CONTACT_POINT_ID,
             "pending_trial_count": pending_count, "legacy_candidate_trial_count": legacy_count,
             "has_training_data": complete and accepted_count > 0 and not diagnostic,

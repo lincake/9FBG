@@ -1,6 +1,7 @@
 """Explicit negative labels replay real-shaped immutable synthetic source evidence."""
 from copy import deepcopy
 import json
+import hashlib
 
 import numpy as np
 import pytest
@@ -75,7 +76,47 @@ def no_contact_archive(root, name="explicit_no_contact", *, trials_count=2):
     return path
 
 
-def test_no_contact_dataset_is_nonspatial_keeps_real_wrench_and_negative_optimization(tmp_path):
+def test_transient_force_spike_is_excluded_from_negative_training_windows(tmp_path):
+    path = no_contact_archive(tmp_path, trials_count=1)
+    manifest_path = path / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    trial = manifest["final"]["trials"][0]
+    forces = [json.loads(line) for line in (path / "raw_force.jsonl").read_text(encoding="utf-8").splitlines()]
+    target = next(row for row in forces if row["trial_id"] == trial["trial_id"] and row["phase"] == "no_contact")
+    target["force_values"][0] += .11
+    _rewrite(path, "raw_force.jsonl", forces)
+    manifest["files"]["raw_force.jsonl"] = hashlib.sha256((path / "raw_force.jsonl").read_bytes()).hexdigest()
+    metrics = trial["quality"]["metrics"]
+    metrics.update(spike_frames=1, peak_sustained_excursion_frames=1,
+                   spike_exclusion_ms=45, spike_exclusion_rule="synchronized_spectrum_endpoint_within_45ms")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    data = load_dataset(tmp_path, [path.name])
+
+    assert data["contact_mask"].any()
+    assert not data["position_mask"].any()
+
+
+def test_five_consecutive_force_excursions_are_rejected_by_training_read(tmp_path):
+    path = no_contact_archive(tmp_path, name="five_spike_no_contact", trials_count=1)
+    manifest_path = path / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    trial = manifest["final"]["trials"][0]
+    forces = [json.loads(line) for line in (path / "raw_force.jsonl").read_text(encoding="utf-8").splitlines()]
+    rows = [row for row in forces if row["trial_id"] == trial["trial_id"] and row["phase"] == "no_contact"][:5]
+    for row in rows:
+        row["force_values"][0] += .11
+    _rewrite(path, "raw_force.jsonl", forces)
+    manifest["files"]["raw_force.jsonl"] = hashlib.sha256((path / "raw_force.jsonl").read_bytes()).hexdigest()
+    trial["quality"]["metrics"].update(spike_frames=5, peak_sustained_excursion_frames=5,
+                                        spike_exclusion_ms=45,
+                                        spike_exclusion_rule="synchronized_spectrum_endpoint_within_45ms")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="连续超限"):
+        load_dataset(tmp_path, [path.name])
+
+
     path = no_contact_archive(tmp_path)
     data = load_dataset(tmp_path, [path.name])
     assert data["contact"].dtype == np.float32 and data["contact_mask"].dtype == bool

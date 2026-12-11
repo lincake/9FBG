@@ -15,6 +15,8 @@ import uuid
 SCHEMA = "spectral_model_v1"
 CONTACT_SCHEMA = "spectral_model_v2"
 MODEL_KIND = "spectral_gru"
+TIMEXER_MODEL_KIND = "timexer_forecaster"
+TSMIXER_MODEL_KIND = "tsmixer_forecaster"
 AXES = ["Fx", "Fy", "Fz", "Mx", "My", "Mz"]
 UNITS = ["N", "N", "N", "N·m", "N·m", "N·m"]
 ARCHITECTURE = {"input_size": 512, "frame_mlp": [128, 64], "activation": "ReLU",

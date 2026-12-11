@@ -9,6 +9,7 @@ gate. The historical timed protocol and quality-v1 records keep their meanings.
 from __future__ import annotations
 
 from bisect import bisect_left
+from collections import deque
 from copy import deepcopy
 import math
 import statistics
@@ -17,9 +18,15 @@ import time
 from .timed_wrench import CRITERIA as TIMED_CRITERIA, SYNC_RULE, TimedWrenchMixin, finite, identity, spectrum, stamp, trusted
 from .no_contact import (NO_CONTACT_POINT_ID, NO_CONTACT_QUALITY_VERSION, CONTACT_LABEL_VERSION,
                          no_contact_criteria, no_contact_limits)
+from .no_contact_quality import (ExcursionState, SUSTAINED_EXCURSION_LIMIT_FRAMES,
+                                 excluded_spectrum_window, spectrum_affected_by_excursion,
+                                 update_excursion)
 
 PROTOCOL = "force_target_wrench_v1"
 QUALITY_VERSION = "force_target_wrench_quality_v2"
+NO_CONTACT_GOAL_S = 86400
+NO_CONTACT_SEGMENT_S = 3600
+NO_CONTACT_SUSTAINED_EXCURSION_FRAMES = 5
 RANGE_POLICY = "target_strictly_below_upper_v1"
 CRITERIA = {key: deepcopy(value) for key, value in TIMED_CRITERIA.items()
             if key not in {"main_duration_s", "pre_duration_s", "pre_timeout_s", "minimum_main_spectra"}}
@@ -40,6 +47,102 @@ def _label_values(rows, times, timestamp):
         fraction = (timestamp-times[index-1])/(times[index]-times[index-1])
         return [a+(b-a)*fraction for a, b in zip(rows[index-1]["values"], rows[index]["values"])]
     return None
+
+
+class NoContactLabelAccumulator:
+    """Incrementally match ordered spectra to force frames with bounded memory."""
+    buffer_capacity = 8
+
+    def __init__(self, zero, contact_threshold, *, defer_spectrum_match=False):
+        self.zero = list(zero)
+        self.contact_threshold = contact_threshold
+        self.defer_spectrum_match = defer_spectrum_match
+        self.force_rows = deque(maxlen=self.buffer_capacity)
+        self.pending_spectra = deque(maxlen=self.buffer_capacity)
+        self.count = self.valid = self.contact = self.rejected = 0
+        self.last_spectrum_stamp = None
+        self.overflow = False
+        self.excursion_stamps = deque(maxlen=self.buffer_capacity)
+        self.exclusion_windows = deque(maxlen=self.buffer_capacity)
+
+    def add_force(self, row):
+        if len(self.force_rows) == self.buffer_capacity:
+            oldest = self.force_rows[0]
+            next_row = self.force_rows[1]
+            if any(sample["stamp"] < next_row["stamp"] for sample in self.pending_spectra):
+                self.overflow = True
+            self.force_rows.popleft()
+        self.force_rows.append(row)
+        self._drain()
+
+    def add_spectrum(self, sample):
+        if self.exclusion_windows:
+            start_ns, end_ns = self.exclusion_windows[-1]
+            if start_ns <= sample["stamp"] <= end_ns:
+                self.count += 1
+                self.rejected += 1
+                self.last_spectrum_stamp = sample["stamp"]
+                return
+        self.count += 1
+        self.last_spectrum_stamp = sample["stamp"]
+        if len(self.pending_spectra) == self.buffer_capacity:
+            self.pending_spectra.popleft()
+            self.rejected += 1
+            self.overflow = True
+        self.pending_spectra.append(sample)
+        self._drain()
+
+    def reject_spectrum(self, sample):
+        self.count += 1
+        self.rejected += 1
+        self.last_spectrum_stamp = sample["stamp"]
+
+    def exclude_window(self, *, start_ns, end_ns):
+        if len(self.excursion_stamps) == self.buffer_capacity:
+            self.overflow = True
+        if len(self.exclusion_windows) == self.buffer_capacity:
+            self.overflow = True
+        self.exclusion_windows.append((start_ns, end_ns))
+        self.excursion_stamps.append((start_ns + end_ns) // 2)
+        kept = deque(maxlen=self.buffer_capacity)
+        for sample in self.pending_spectra:
+            if start_ns <= sample["stamp"] <= end_ns:
+                self.rejected += 1
+            else:
+                kept.append(sample)
+        self.pending_spectra = kept
+        self._drain()
+
+    def _drain(self):
+        if not self.force_rows:
+            return
+        right = self.force_rows[-1]
+        ready = []
+        while self.pending_spectra:
+            sample = self.pending_spectra[0]
+            if sample["stamp"] > right["stamp"]:
+                break
+            if self.defer_spectrum_match and sample["stamp"] + 45_000_000 > right["stamp"]:
+                break
+            ready.append(self.pending_spectra.popleft())
+        if not ready:
+            return
+        times = [row["stamp"] for row in self.force_rows]
+        for sample in ready:
+            values = _label_values(self.force_rows, times, sample["stamp"])
+            if values is None:
+                self.rejected += 1
+                continue
+            corrected = [value-zero for value, zero in zip(values, self.zero)]
+            self.valid += 1
+            self.contact += math.sqrt(sum(value*value for value in corrected[:3])) > self.contact_threshold
+        while len(self.force_rows) > 2:
+            self.force_rows.popleft()
+
+    def finalize(self):
+        self._drain(flush=True)
+        if self.overflow:
+            self.rejected = max(self.rejected, 1)
 
 
 def force_target_settings(value):
@@ -78,6 +181,8 @@ def force_target_settings(value):
         raise ValueError("目标合力必须高于有效接触阈值")
     value["force_target_wrench_criteria"] = rules
     no_contact_rules = no_contact_criteria(rules)
+    no_contact_rules["maximum_force_gap_ms"] = 250
+    no_contact_rules["maximum_spectrum_gap_ms"] = 1000
     if "no_contact_criteria" in value and value["no_contact_criteria"] != no_contact_rules:
         raise ValueError("无接触采集规则改变需要新的规则版本")
     value["no_contact_criteria"] = no_contact_rules
@@ -110,9 +215,16 @@ class ForceTargetWrenchMixin(TimedWrenchMixin):
                          checkpoint_token=None, checkpoint_sequence=0, frozen_quality=None, next_baseline=None,
                          main_spectra_seen=set(), preload_elapsed_s=0, preload_contact_detected=False,
                          preload_force_first_ns=None, preload_spectrum_first_ns=None,
-                         press_prompt_ns=None, zero_requested_ns=None)
+                         press_prompt_ns=None, zero_requested_ns=None, label_accumulator=None)
             if self._no_contact_selected():
                 state.update(no_contact=True, peak_abs_wrench=[0.] * 6, no_contact_peak_force_norm_N=0.)
+                state["no_contact_excursion"] = ExcursionState()
+                state["no_contact_spike_windows"] = deque(maxlen=NoContactLabelAccumulator.buffer_capacity)
+                state["label_accumulator"] = NoContactLabelAccumulator(
+                    self.baseline["force_zero"], self._wrench_rules()["contact_force_norm_N"], defer_spectrum_match=True)
+                seed_force = state.pop("no_contact_seed_force", None)
+                if seed_force is not None:
+                    state["label_accumulator"].add_force(seed_force)
                 self._trials[self.trial_id].update(sample_label="no_contact", sample_label_version=CONTACT_LABEL_VERSION,
                                                   operator_confirmed=True)
             self._trials[self.trial_id].update(target_force_norm_N=self.settings["target_force_norm_N"],
@@ -154,6 +266,8 @@ class ForceTargetWrenchMixin(TimedWrenchMixin):
                 return False
             boundary = max(time.perf_counter_ns(), self._timeline[-1][0])
             self._timed["trial"]["pre_start_ns"] = boundary
+            if self._timed["trial"].get("no_contact"):
+                self._timed["trial"]["no_contact_sustained_excursion"] = 0
             self.phase, self._guided["step"] = "preload", "preload"
             self._transition("training_pause_acknowledged", at_ns=boundary, pause_reason=self._timed["pause_reason"],
                              acquisition_protocol=PROTOCOL, preload_duration_s=2,
@@ -222,11 +336,17 @@ class ForceTargetWrenchMixin(TimedWrenchMixin):
             state["spectra_seen"].add(sample["identity"])
             state["last_spectrum_ns"] = sample["stamp"]
             return  # Raw persisted, but saving frames do not extend frozen data.
-        if key in state["spectra_seen"]:
+        key = identity(frame)
+        duplicate = (key == state.get("last_no_contact_spectrum_identity") if state.get("no_contact")
+                    else key in state["spectra_seen"])
+        if duplicate:
             state["faults"].add("原始光谱帧身份重复")
             return
         if key:
-            state["spectra_seen"].add(key)
+            if state.get("no_contact"):
+                state["last_no_contact_spectrum_identity"] = key
+            else:
+                state["spectra_seen"].add(key)
         if annotation["phase"] == "waiting_training":
             return
         state["raw_total"] += 1
@@ -242,8 +362,17 @@ class ForceTargetWrenchMixin(TimedWrenchMixin):
         if annotation["phase"] == "preload" and state["preload_spectrum_first_ns"] is None:
             state["preload_spectrum_first_ns"] = timestamp
         if annotation["phase"] in {"loading", "release", "no_contact"}:
-            state["main_spectra"].append(sample)
-            state["main_spectra_seen"].add(key)
+            if state.get("no_contact") and annotation["phase"] == "no_contact":
+                accumulator = state["label_accumulator"]
+                if any(start_ns <= timestamp <= end_ns
+                       for start_ns, end_ns in state["no_contact_spike_windows"]):
+                    accumulator.reject_spectrum(sample)
+                else:
+                    accumulator.add_spectrum(sample)
+                    state["last_no_contact_spectrum_identity"] = key
+            else:
+                state["main_spectra"].append(sample)
+                state["main_spectra_seen"].add(key)
         if (annotation["phase"] == "recovery" and timestamp > state["zero_requested_ns"]
                 and not state["recovery_spectra"]):
             state["recovery_spectra"].append(sample)
@@ -289,10 +418,23 @@ class ForceTargetWrenchMixin(TimedWrenchMixin):
             state["peak_abs_wrench"] = [max(old, abs(value)) for old, value in zip(state["peak_abs_wrench"], corrected)]
             state["no_contact_peak_force_norm_N"] = max(state["no_contact_peak_force_norm_N"], norm or 0.)
             limit, axes = no_contact_limits(self._wrench_rules(), self.baseline)
-            if norm is not None and (norm > limit or any(abs(v) > axis for v, axis in zip(corrected, axes))):
-                state["faults"].add("无接触采集期间六轴读数超出无载范围，不能标为无接触样本")
-                if annotation.get("phase") == "preload":
-                    state["preload_contact_detected"] = True
+            exceeded = norm is not None and (norm > limit or any(abs(v) > axis for v, axis in zip(corrected, axes)))
+            if annotation.get("phase") == "no_contact":
+                sustained = update_excursion(state["no_contact_excursion"], exceeded)
+                if exceeded:
+                    state["no_contact_excursion"].add_stamp(timestamp)
+                if exceeded:
+                    window = excluded_spectrum_window(timestamp)
+                    windows = state["no_contact_spike_windows"]
+                    if len(windows) == windows.maxlen:
+                        state["label_accumulator"].overflow = True
+                    windows.append(window)
+                    state["label_accumulator"].exclude_window(start_ns=window[0], end_ns=window[1])
+                if sustained:
+                    state["faults"].add("无接触六轴超限连续达到 5 帧")
+            elif exceeded:
+                state["faults"].add("无接触采前六轴读数超出无载范围，不能作为无载基线")
+                state["preload_contact_detected"] = True
         if annotation.get("phase") == "preload" and state["preload_force_first_ns"] is None:
             state["preload_force_first_ns"] = timestamp
         if not state.get("no_contact") and annotation.get("phase") == "preload" and norm is not None and norm > self._wrench_rules()["contact_force_norm_N"]:
@@ -353,10 +495,11 @@ class ForceTargetWrenchMixin(TimedWrenchMixin):
         self._timed_finish(recovery_force=force_rows, recovery_spectra=spectral_rows)
 
     def _target_label_statistics(self, state):
-        # Source lists append only under the experiment lock. Once a spectrum
-        # has its right force endpoint, later ordered force frames cannot change
-        # its match. Keep only the not-yet-bracketed tail pending. This avoids
-        # rescoring an entire long trial in UI reads or device receive callbacks.
+        accumulator = state.get("label_accumulator") if state.get("no_contact") else None
+        if accumulator is not None:
+            rejected = {"missing_or_distant_bracket": accumulator.rejected} if accumulator.rejected else {}
+            return accumulator.valid, accumulator.contact, rejected
+        # Contact trials retain the historical full-history matching behavior.
         rows, spectra = state["force_samples"], state["main_spectra"]
         signature = (self.session_id, state["trial_id"], id(rows), id(spectra),
                      tuple(self.baseline["force_zero"]), self._wrench_rules()["contact_force_norm_N"])
@@ -420,7 +563,12 @@ class ForceTargetWrenchMixin(TimedWrenchMixin):
             return False, "请等待采集准备完成，训练进程尚未确认保护暂停"
         trial = self._trials[self.trial_id]
         if state["faults"]:
-            return False, "本轮已有质量故障，请中止本轮：" + "；".join(sorted(state["faults"]))
+            blocking_faults = set(state["faults"])
+            if state.get("no_contact"):
+                blocking_faults.discard("六轴源帧时间间断")
+                blocking_faults.discard("原始光谱时间间断")
+            if blocking_faults:
+                return False, "本轮已有质量故障，请中止本轮：" + "；".join(sorted(blocking_faults))
         if trial.get("manual_mark") or trial.get("bad"):
             return False, "本轮已标记无效，请中止本轮并保留原始记录"
         if self.phase == "preload":
@@ -440,9 +588,13 @@ class ForceTargetWrenchMixin(TimedWrenchMixin):
             timestamp = state[key]
             if type(timestamp) is not int or not 0 <= now - timestamp <= rules[gap] * 1e6:
                 return False, label + "采集源尚未就绪或已过期，请等待新的有效源帧"
-        valid, contact, _ = self._target_label_statistics(state)
+        valid, contact, rejected = self._target_label_statistics(state)
         minimum = rules["minimum_no_contact_spectra"] if no_contact else rules["minimum_contact_spectra"]
         if no_contact:
+            accumulator = state["label_accumulator"]
+            if accumulator.overflow:
+                return False, "无接触光谱与六轴源帧回调间隔过大，当前段不具备可信标签；请中止并重采"
+            valid, _, _ = self._target_label_statistics(state)
             duration = (state["last_spectrum_ns"] - state["main_start_ns"])/1e9
             if valid < minimum or duration < rules["minimum_recording_s"]:
                 return False, f"请继续记录无接触样本，至少 {minimum} 帧且不少于 {rules['minimum_recording_s']:g} 秒"
@@ -450,7 +602,8 @@ class ForceTargetWrenchMixin(TimedWrenchMixin):
             return False, f"可信接触光谱不足 {minimum} 帧（当前 {contact} 帧），可继续在目标点缓慢按压，或中止重采"
         if state["raw_valid"] / max(1, state["raw_total"]) < rules["minimum_raw_valid_ratio"]:
             return False, "完整原始光谱比例尚未达到采集要求，请继续记录或中止本轮"
-        if valid / max(1, len(state["main_spectra"])) < rules["minimum_label_ratio"]:
+        denominator = state["label_accumulator"].count if no_contact else len(state["main_spectra"])
+        if valid / max(1, denominator) < rules["minimum_label_ratio"]:
             return False, "可信六轴标签覆盖尚未达到采集要求，请继续记录或中止本轮"
         return True, None
 
@@ -458,7 +611,8 @@ class ForceTargetWrenchMixin(TimedWrenchMixin):
         if state.get("no_contact"):
             return self._no_contact_quality(state, aborted=aborted)
         valid, contact, rejected = self._target_label_statistics(state)
-        count = len(state["main_spectra"])
+        accumulator = state.get("label_accumulator")
+        count = accumulator.count if accumulator is not None else len(state["main_spectra"])
         ratio = state["raw_valid"]/max(1, state["raw_total"])
         label_ratio = valid/max(1, count)
         reasons = sorted(state["faults"])
@@ -502,11 +656,20 @@ class ForceTargetWrenchMixin(TimedWrenchMixin):
         valid, _, rejected = self._target_label_statistics(state)
         rules = self._wrench_rules()
         limit, axes = no_contact_limits(rules, self.baseline)
-        count = len(state["main_spectra"])
-        duration = max(0, (state["main_spectra"][-1]["stamp"]-state["main_start_ns"])/1e9) if count else 0
+        accumulator = state["label_accumulator"]
+        count = accumulator.count
+        duration = max(0, (state["last_spectrum_ns"] - state["main_start_ns"])/1e9) if state["last_spectrum_ns"] else 0
         reasons = sorted(state["faults"])
-        ratio = state["raw_valid"]/max(1, state["raw_total"])
+        if accumulator.overflow:
+            reasons.append("无接触尖峰排除窗口超过缓存上限，当前段不能标为负类")
+        if state["no_contact_excursion"].peak_consecutive:
+            state_message = (f"无接触六轴超限：当前连续 {state['no_contact_excursion'].consecutive} 帧，"
+                             f"累计尖峰 {state['no_contact_excursion'].spike_frames} 帧；"
+                             f"连续 {SUSTAINED_EXCURSION_LIMIT_FRAMES} 帧将判定为持续故障，尖峰同步窗口不作负类")
+        else:
+            state_message = None
         label_ratio = valid/max(1, count)
+        ratio = state["raw_valid"]/max(1, state["raw_total"])
         if not state["finish_requested"] or not state["unloaded_evidence"]:
             reasons.append("未取得手动结束的无接触声明及直接回零源帧")
         if state["preload_elapsed_s"] < rules["preload_duration_s"]:
@@ -518,6 +681,9 @@ class ForceTargetWrenchMixin(TimedWrenchMixin):
         if self._trials[state["trial_id"]].get("manual_mark"):
             reasons.append("本轮有人工异常标记")
         metrics = {"sample_label": "no_contact", "sample_label_version": CONTACT_LABEL_VERSION,
+                   "no_contact_spike_frames": state["no_contact_excursion"].spike_frames,
+                   "no_contact_peak_sustained_excursion_frames": state["no_contact_excursion"].peak_consecutive,
+                   "no_contact_sustained_excursion_limit_frames": SUSTAINED_EXCURSION_LIMIT_FRAMES,
                    "operator_confirmed": True, "recording_started_monotonic_ns": state["main_start_ns"],
                    "finish_requested": state["finish_requested"], "finish_requested_monotonic_ns": state["finish_requested_ns"],
                    "recording_duration_s": state["elapsed_s"], "no_contact_recorded_duration_s": duration,
@@ -532,9 +698,15 @@ class ForceTargetWrenchMixin(TimedWrenchMixin):
                    "unloaded_axis_limits": axes, "peak_abs_wrench": list(state["peak_abs_wrench"]),
                    "peak_force_norm_N": state["no_contact_peak_force_norm_N"], "force_frames": state["force_total"],
                    "force_valid_frames": state["force_valid"], "unloaded_evidence": deepcopy(state["unloaded_evidence"]),
+                   "spike_frames": state["no_contact_excursion"].spike_frames,
+                   "peak_sustained_excursion_frames": state["no_contact_excursion"].peak_consecutive,
+                   "sustained_excursion_frames": state["no_contact_excursion"].consecutive,
+                   "spike_exclusion_ms": 45, "sustained_excursion_limit_frames": NO_CONTACT_SUSTAINED_EXCURSION_FRAMES,
+                   "spike_exclusion_rule": "synchronized_spectrum_endpoint_within_45ms",
                    "sync_rule": deepcopy(SYNC_RULE), "physical_accuracy_qualified": False}
         return {"accepted": not aborted and not reasons, "reasons": reasons, "metrics": metrics,
-                "criteria_version": NO_CONTACT_QUALITY_VERSION, "acquisition_protocol": PROTOCOL}
+                "criteria_version": NO_CONTACT_QUALITY_VERSION, "acquisition_protocol": PROTOCOL,
+                "capture_note": state_message}
 
     def _target_prepare_baseline(self, state, force_rows, spectral_rows):
         self._baseline_number += 1
@@ -711,9 +883,15 @@ class ForceTargetWrenchMixin(TimedWrenchMixin):
                      quality_faults=sorted(state["faults"]) if state else [])
         value["can_finish"], value["finish_block_reason"] = self._target_finish_permission()
         if self._no_contact_selected():
+            excursion = state.get("no_contact_excursion") if state else None
+            capture_note = (f"无接触六轴超限：当前连续 {excursion.consecutive} 帧，累计超限 {excursion.spike_frames} 帧，"
+                            f"最长连续 {excursion.peak_consecutive} 帧；连续 {SUSTAINED_EXCURSION_LIMIT_FRAMES} 帧将判定为持续故障，"
+                            f"超限同步窗口不作负类"
+                            if excursion and excursion.spike_frames else None)
             value.update(sample_label="no_contact", criteria_version=NO_CONTACT_QUALITY_VERSION,
                          target_force_norm_N=None, force_progress_percent=0, press_prompt_ready=False,
-                         current_round=value["point_attempts"]+(0 if state else 1), point_progress_percent=None)
+                         current_round=value["point_attempts"]+(0 if state else 1), point_progress_percent=None,
+                         capture_note=capture_note)
             messages.update(preload="正在记录 2 秒无接触采前基线，请持续移开接触棒",
                             no_contact="正在采集无接触样本，可自行决定记录时长，数据足够后点击结束本轮",
                             round_complete="本轮无接触样本已保存，可选择其他点位或继续采集无接触")

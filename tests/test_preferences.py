@@ -8,7 +8,12 @@ import urllib.error
 import urllib.request
 
 
-def test_settings_survive_new_process_without_restoring_measurement_state(tmp_path):
+def test_spectrum_only_no_contact_protocol_preference_round_trips(tmp_path):
+    store = Preferences(tmp_path)
+    store.update("experiment", {"acquisition_protocol": "no_contact_spectrum_v1"})
+    restored = Preferences(tmp_path)
+    assert restored.error is None
+    assert restored.values["experiment"]["acquisition_protocol"] == "no_contact_spectrum_v1"
     userdata = tmp_path / "not-created"
     store = Preferences(userdata)
     assert store.snapshot()["values"] == {} and not userdata.exists()
@@ -115,6 +120,18 @@ def test_spectral_preferences_preserve_options_without_unloaded_authorization(tm
         with pytest.raises(ValueError, match="确认不能持久化"):
             store.update(section, patch)
     assert store.path.read_bytes() == original
+
+
+def test_tsmixer_training_preferences_round_trip_architecture_options(tmp_path):
+    store = Preferences(tmp_path)
+    options = {"method": "tsmixer_forecast", "context_length": 96, "prediction_length": 12,
+               "mixer_dim": 128, "mixer_layers": 3, "dropout": .2}
+    store.update("analysis", options)
+
+    restored = Preferences(tmp_path)
+
+    assert restored.error is None
+    assert restored.values["analysis"] == options
 
 
 @pytest.mark.parametrize("section,patch", [

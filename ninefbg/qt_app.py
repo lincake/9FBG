@@ -159,6 +159,8 @@ class MainWindow(QMainWindow):
             area = QScrollArea()
             area.setWidgetResizable(True)
             area.setWidget(page)
+            if page is self.experiment_page:
+                self.experiment_scroll = area
             self.tabs.addTab(area, title)
         self.tabs.currentChanged.connect(self.tab_changed)
         if hasattr(self.pulse_page, "freeze_others"):
@@ -312,6 +314,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="9FBG 原生 PyQt6 桌面工作台；启动不连接硬件")
     parser.add_argument("--userdata", type=Path, default=ROOT / "userdata")
     parser.add_argument("--smoke-test", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--smoke-state", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--quit-after-ms", type=int, default=0, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     app = QApplication([sys.argv[0]])
@@ -359,6 +362,33 @@ def main(argv=None):
             def smoke():
                 if not ctx.state:
                     QTimer.singleShot(100, smoke)
+                    return
+                if args.smoke_state:
+                    app.processEvents()
+                    ctx.timer.stop()
+                    window.ctx.snapshot_ready.disconnect(window.update_state)
+                    override = json.loads(args.smoke_state.read_text(encoding="utf-8"))
+                    if not isinstance(override, dict):
+                        raise ValueError("smoke-state 须为 JSON 对象")
+                    window.tabs.setCurrentIndex(1)
+                    window.experiment_page.tabs.setCurrentIndex(2)
+                    window.experiment_page.update_state({**ctx.state, **override})
+                    app.processEvents()
+                    window.resize(window.width(), 900)
+                    app.processEvents()
+                    page = window.experiment_page
+                    scroll = window.experiment_scroll
+                    scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
+                    inner_scroll = page.tabs.currentWidget()
+                    inner_scroll.verticalScrollBar().setValue(inner_scroll.verticalScrollBar().maximum())
+                    app.processEvents()
+                    destination = args.smoke_test.resolve()
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    window.grab().save(str(destination))
+                    destination.with_suffix(".json").write_text(json.dumps({"product": PRODUCT, "version": VERSION,
+                        "page": "TimeXer realtime forecast", "hardware_connected": False,
+                        "analysis": override.get("analysis", {})}, ensure_ascii=False, indent=2), encoding="utf-8")
+                    window.close()
                     return
                 destination = args.smoke_test.resolve()
                 destination.parent.mkdir(parents=True, exist_ok=True)

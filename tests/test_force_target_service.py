@@ -98,7 +98,26 @@ def test_checkpoint_ack_holds_training_pause_and_reference_until_actual_save(tmp
         service.analysis.close()
 
 
-def test_old_prediction_cannot_compare_against_new_round_zero(tmp_path):
+def test_timexer_load_passes_verified_model_digest_to_manual_validation(tmp_path, monkeypatch):
+    service = AcquisitionService(Path(__file__).resolve().parents[1], tmp_path)
+    digest = "a" * 64
+    configured = []
+    monkeypatch.setattr(service.experiment, "snapshot", lambda: {"running": False})
+    monkeypatch.setattr(service.analysis, "load", lambda model_id: {
+        "model_id": model_id, "model_kind": "timexer_forecaster", "model_sha256": digest,
+        "formal_ready": False,
+    })
+    monkeypatch.setattr(service.validation, "configure", lambda checksum, model_id: configured.append((checksum, model_id)))
+    monkeypatch.setattr(service, "snapshot", lambda: {"analysis": {"model_id": "Xfixture"}})
+    try:
+        result = service.analysis_load("Xfixture", unloaded_confirmed=True)
+        assert configured == [(digest, "Xfixture")]
+        assert result["model_kind"] == "timexer_forecaster"
+        assert result["model_sha256"] == digest
+    finally:
+        service.analysis.close()
+
+
     service = AcquisitionService(Path(__file__).resolve().parents[1], tmp_path)
     prediction = {"valid": True, "reference_id": "old-S0", "wrench_pred": [1] * 6, "point_id": "P01"}
     try:

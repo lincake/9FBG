@@ -8,7 +8,7 @@ import time
 import numpy as np
 import pytest
 
-from ninefbg.spectral_data import SYNC_RULE, align_force, fit_normalization, load_dataset, training_selection
+from ninefbg.spectral_data import SYNC_RULE, _annotation, align_force, fit_normalization, load_dataset, training_selection
 from ninefbg.spectral_model import AXES, UNITS, build_network, load_bundle, masked_losses, validate_metadata, metadata_digest
 from ninefbg.spectral_training import SpectralTrainingManager
 from ninefbg.experiment import coordinate_definition, default_point_grid
@@ -79,6 +79,18 @@ def spectral_archive(userdata, name="replay_session_1", *, sample_offset=0., tri
         manifest["files"][name_] = hashlib.sha256(file.read_bytes()).hexdigest()
     (path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return path
+
+
+def test_legacy_annotation_reuses_precomputed_event_timestamps():
+    class IndexedEvents(list):
+        def __iter__(self):
+            raise AssertionError("event timeline must be precomputed once")
+
+    events = IndexedEvents([{"host_rx_monotonic_ns": 10, "trial_id": "T1"},
+                            {"host_rx_monotonic_ns": 20, "trial_id": "T2"}])
+
+    assert _annotation({"host_rx_monotonic_ns": 15}, events, [10, 20]) == events[0]
+    assert _annotation({"host_rx_monotonic_ns": 20}, events, [10, 20]) == events[1]
 
 
 def _rewrite(path, filename, rows):

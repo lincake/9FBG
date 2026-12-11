@@ -92,6 +92,99 @@ def inference(**changes):
     return value
 
 
+def test_timexer_frame_parameters_are_saved_as_integers(app):
+    workspace = ExperimentWorkspace(FakeContext())
+
+    assert workspace.forecast_widgets["context_length"].value() == 64
+    assert type(workspace.forecast_widgets["context_length"].value()) is int
+    assert type(workspace.forecast_widgets["prediction_length"].value()) is int
+
+    workspace._fresh_timer.stop()
+    workspace._preference_timer.stop()
+    workspace.close()
+    workspace.deleteLater()
+    app.processEvents()
+
+
+def test_tsmixer_method_submits_architecture_parameters(workspace):
+    widget, context = workspace
+    widget.training_method.setCurrentIndex(widget.training_method.findData("tsmixer_forecast"))
+    widget.sessions = [session()]
+    widget.selected_sessions = {"E1"}
+
+    widget._start_training()
+
+    action, payload = context.calls[-1]
+    assert action == "training/start"
+    assert payload["method"] == "tsmixer_forecast"
+    assert payload["mixer_dim"] == 64
+    assert payload["mixer_layers"] == 2
+    assert payload["context_length"] == 64
+    assert payload["prediction_length"] == 8
+
+
+def test_no_contact_spike_status_is_visible_in_capture_workspace(workspace):
+    widget, _context = workspace
+    guided = {"enabled": True, "step": "no_contact", "capture_note": "无接触六轴超限：当前连续 0 帧，累计超限 158 帧，最长连续 8 帧；连续 5 帧将判定为持续故障，超限同步窗口不作负类",
+              "accepted_by_point": {"NO_CONTACT": 0}, "quality_faults": []}
+    exp = {"running": True, "session_id": "E1", "point_id": "NO_CONTACT", "trial_id": "T1",
+           "phase": "no_contact", "settings": {"acquisition_protocol": "force_target_wrench_v1"},
+           "guided": guided, "baseline": {"ready": True}}
+
+    widget.update_state(state(experiment=exp))
+
+    assert "当前连续 0 帧" in widget.preload_status.text()
+    assert "累计超限 158 帧" in widget.preload_status.text()
+    assert "最长连续 8 帧" in widget.preload_status.text()
+    assert "超限同步窗口不作负类" in widget.preload_status.text()
+
+
+def test_spectrum_only_finish_button_visibility_and_enablement(workspace):
+    widget, _context = workspace
+    spectrum_settings = {"acquisition_protocol": "no_contact_spectrum_v1"}
+    active = experiment(step="no_contact", point_id="NO_CONTACT", trial_id="T1",
+                        phase="no_contact", settings=spectrum_settings,
+                        guided={"enabled": True, "step": "no_contact", "can_finish": True},
+                        baseline={"ready": True})
+
+    widget.protocol.setCurrentIndex(widget.protocol.findData("no_contact_spectrum_v1"))
+    widget.update_state(state(force_connected=False, experiment=active))
+    assert not widget.trial_finish_button.isHidden()
+    assert widget.trial_finish_button.isEnabled()
+
+    active["trial_id"] = None
+    active["phase"] = "idle"
+    active["guided"] = {"enabled": True, "step": "ready", "can_finish": False}
+    widget.update_state(state(force_connected=False, experiment=active))
+    assert not widget.trial_finish_button.isHidden()
+    assert not widget.trial_finish_button.isEnabled()
+
+    widget.protocol.setCurrentIndex(widget.protocol.findData("force_target_wrench_v1"))
+    widget.update_state(state(experiment=experiment(trial_id="T2", phase="release",
+                                                   guided={"enabled": True, "step": "release", "can_finish": True})))
+    assert not widget.trial_finish_button.isHidden()
+
+    widget.protocol.setCurrentIndex(widget.protocol.findData("guided_round_v1"))
+    widget.update_state(state(experiment=experiment()))
+    assert not widget.trial_finish_button.isHidden()
+
+
+def test_spectrum_only_no_contact_gates_do_not_require_px6d(app):
+    from ninefbg.qt_experiment import capture_gates
+
+    snapshot = state(running=True, force_connected=False, mode="hardware")
+    assert capture_gates(snapshot, "NO_CONTACT", protocol_override="no_contact_spectrum_v1")["start"]
+    snapshot["experiment"] = {"running": True, "point_id": "NO_CONTACT",
+                              "settings": {"acquisition_protocol": "no_contact_spectrum_v1",
+                                           "setup_policy": SETUP_POLICY, "coordinates_confirmed": True},
+                              "guided": {"enabled": True, "step": "needs_baseline"},
+                              "baseline": {"ready": False}}
+    assert capture_gates(snapshot, "NO_CONTACT")["baseline"]
+    snapshot["experiment"]["baseline"] = {"ready": True}
+    snapshot["experiment"]["guided"]["step"] = "ready"
+    assert capture_gates(snapshot, "NO_CONTACT")["trial_start"]
+
+
 def test_current_grid_bottom_left_and_historical_geometry_are_not_reassigned():
     points, current, known = point_layout()
     assert current and known
@@ -175,6 +268,20 @@ def test_baseline_requires_fresh_explicit_unloaded_confirmation(workspace):
     widget.baseline_button.click()
     assert context.calls[-1] == ("experiment/baseline", {"unloaded_confirmed": True})
     assert not widget.unloaded_confirmed.isChecked()
+
+
+def test_force_target_press_round_finishes_only_when_server_allows_it(workspace):
+    widget, context = workspace
+    exp = experiment("release", point_id="P22", trial_id="T1", phase="release")
+    exp["guided"].update(can_finish=False, finish_block_reason="可信接触光谱不足 16 帧")
+    widget.update_state(state(experiment=exp))
+    assert not widget.trial_finish_button.isEnabled()
+
+    exp["guided"].update(can_finish=True, finish_block_reason=None)
+    widget.update_state(state(experiment=exp))
+    assert widget.trial_finish_button.isEnabled()
+    widget.trial_finish_button.click()
+    assert context.calls[-1] == ("experiment/trial", {"action": "finish"})
 
 
 def test_no_contact_and_manual_finish_wait_for_backend_data_gate(workspace):
@@ -391,7 +498,36 @@ def test_model_switch_consumes_unloaded_confirmation_and_reference_requires_anot
     assert context.calls[-1] == ("analysis/reference", {"unloaded_confirmed": True})
 
 
-def test_validation_target_never_goes_to_inference_and_freeze_requires_manual_mode(workspace):
+def test_timexer_view_keeps_operator_target_selectable_and_shows_forecast_horizon(workspace):
+    widget, context = workspace
+    analysis = {
+        "model_id": "Xfixture", "model_kind": "timexer_forecaster", "method": "timexer_forecast",
+        "inference_active": True, "forecast": {"history_length": 64, "prediction_length": 8, "sample_rate_hz": 25.},
+        "forecast_force_history": [{"stamp": 1_760_000_000_000_000_000 - (19 - i) * 40_000_000,
+                                     "values": [float(i)] * 6} for i in range(20)],
+        "forecast_force_zero": [0.] * 6,
+        "test_reference": {"ready": True, "pending": False},
+        "prediction": {"schema": "timexer_forecast_prediction_v1", "status": "有效未来预测",
+                       "valid": True, "recognition_has_head": False, "source_end_monotonic_ns": 1_760_000_000_000_000_000,
+                       "forecast_wrench": [[float(step)] * 6 for step in range(1, 9)]},
+    }
+    widget.update_state(state(analysis=analysis))
+    widget._select_target("P07")
+    assert widget.target_point == "P07"
+    assert widget.target_point_status.text().endswith("P07")
+    assert widget.validation_grid.buttons["P07"].isEnabled()
+    assert "8 帧 · 0.32 s" in widget.prediction_status.text()
+    assert "该旧版 TimeXer 模型不含识别头" in widget.prediction_status.text()
+    assert widget.wrench_table.isHidden() is False
+    assert widget.wrench_table.rowCount() == 3
+    assert [widget.wrench_table.item(row, 0).text() for row in range(3)] == ["Fx / N", "Fy / N", "Fz / N"]
+    assert all(widget.wrench_table.item(row, col).text() != "—" for row in range(3) for col in (1,))
+    assert all(widget.wrench_table.item(row, col).text() == "—" for row in range(3) for col in (2, 3))
+    assert widget.forecast_chart_host.isHidden() is True
+    assert not widget.freeze_button.isEnabled()
+    assert not context.calls
+
+
     widget, context = workspace
     widget.update_state(state(analysis=inference()))
     widget._select_target("P01")
@@ -401,6 +537,24 @@ def test_validation_target_never_goes_to_inference_and_freeze_requires_manual_mo
     widget.validation_mode.setCurrentIndex(widget.validation_mode.findData("judge"))
     widget._freeze()
     assert context.calls[-1] == ("validation/freeze", {"actual_point_id": "P01", "wrench_tolerances": [None] * 6})
+
+
+def test_timexer_aligned_future_prediction_shows_xyz_comparison(workspace):
+    widget, _context = workspace
+    analysis = {"model_id": "Xfixture", "model_kind": "timexer_forecaster", "method": "timexer_forecast",
+                "inference_active": True, "test_reference": {"ready": True},
+                "forecast": {"prediction_length": 8, "sample_rate_hz": 25.},
+                "prediction": {"valid": True, "status": "有效未来预测", "recognition_has_head": False,
+                               "comparison_ready": True, "wrench_pred": [2., 3., 4., 0., 0., 0.],
+                               "wrench_truth": [1.5, 2.5, 3.5, 0., 0., 0.],
+                               "wrench_error": [.5, .5, .5, 0., 0., 0.]}}
+    widget.update_state(state(analysis=analysis))
+    assert widget.wrench_table.isHidden() is False
+    assert [[widget.wrench_table.item(row, col).text() for col in range(4)] for row in range(3)] == [
+        ["Fx / N", "2.000", "1.500", "0.500"],
+        ["Fy / N", "3.000", "2.500", "0.500"],
+        ["Fz / N", "4.000", "3.500", "0.500"]]
+    assert "已到时" in widget.prediction_status.text()
 
 
 @pytest.mark.parametrize("spectral", [True, False])
@@ -552,7 +706,30 @@ def test_force_chart_label_and_overload_limit_follow_actual_protocol(workspace, 
     assert ("color:#b83b32" in widget.live_force.styleSheet()) is overloaded
 
 
-def test_preferences_restore_without_initial_writes_or_confirmation_replay(app):
+def test_timexer_v2_displays_model_point_separately_from_operator_target(workspace):
+    widget, context = workspace
+    analysis = {
+        "model_id": "Xv2fixture", "model_kind": "timexer_forecaster", "method": "timexer_forecast",
+        "inference_active": True, "forecast": {"history_length": 64, "prediction_length": 8, "sample_rate_hz": 25.},
+        "forecast_force_history": [], "forecast_force_zero": [0.] * 6,
+        "test_reference": {"ready": True, "pending": False},
+        "prediction": {"schema": "timexer_forecast_prediction_v1", "status": "有效未来预测",
+                       "valid": True, "recognition_has_head": True, "recognition_valid": True,
+                       "recognized_point_id": "P07", "recognized_contact": True,
+                       "recognition_confidence": .92, "recognition_status": "有效点位识别",
+                       "recognition_untrained_classes": [], "forecast_wrench": [[0.] * 6 for _ in range(8)]},
+    }
+    widget.target_point = "P02"
+    widget.update_state(state(analysis=analysis))
+    assert widget.target_point_status.text().endswith("P02")
+    assert "模型识别：P07" in widget.prediction_status.text()
+    assert "92%" in widget.prediction_status.text()
+    assert widget.validation_grid.buttons["P02"].isChecked()
+    assert "#127c4a" in widget.validation_grid.buttons["P07"].styleSheet()
+    assert not widget.freeze_button.isEnabled()
+    assert not context.calls
+
+
     identifier = "样件 <保留原样> " + "A" * 130
     context = FakeContext({"experiment": {"finger_id": identifier, "selected_point_id": "P07", "repetitions_per_point": 7,
                                            "capture_mode": "peak_drift", "acquisition_protocol": "force_target_wrench_v1", "temperature_C": 23},

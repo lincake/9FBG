@@ -14,6 +14,7 @@ import uuid
 import numpy as np
 
 from .spectral_model import AXES, UNITS, canonical_digest
+from .no_contact import NO_CONTACT_SPECTRUM_LABEL, NO_CONTACT_SPECTRUM_QUALITY_VERSION
 
 SPLIT_VERSION = "spectral_group_split_v1"
 SYNC_RULE = {"schema": "timed_wrench_sync_v1", "maximum_bracket_ms": 60., "maximum_endpoint_ms": 45.,
@@ -21,8 +22,9 @@ SYNC_RULE = {"schema": "timed_wrench_sync_v1", "maximum_bracket_ms": 60., "maxim
 LEGACY_SYNC_RULE = {"schema": "legacy_receive_sync_v1", "maximum_bracket_ms": 40., "maximum_endpoint_ms": 25.,
                     "hardware_delay_calibration": "unknown"}
 RAW_FILES = {"raw_spectra.jsonl", "raw_force.jsonl", "results.jsonl", "events.jsonl"}
-SPECTRAL_PROTOCOLS = {"timed_wrench_v1", "force_target_wrench_v1"}
+SPECTRAL_PROTOCOLS = {"timed_wrench_v1", "force_target_wrench_v1", "no_contact_spectrum_v1"}
 TARGET_PROTOCOL = "force_target_wrench_v1"
+SPECTRUM_ONLY_NO_CONTACT_PROTOCOL = "no_contact_spectrum_v1"
 TARGET_QUALITY = "force_target_wrench_quality_v1"
 TARGET_QUALITY_V2 = "force_target_wrench_quality_v2"
 TARGET_QUALITIES = {TARGET_QUALITY, TARGET_QUALITY_V2}
@@ -39,6 +41,8 @@ def _no_contact(trial):
 
 
 def _contact_supervision(trial, phase, sync, criteria, position_valid):
+    if trial.get("acquisition_protocol") == SPECTRUM_ONLY_NO_CONTACT_PROTOCOL:
+        return 0., trial.get("sample_label") == NO_CONTACT_SPECTRUM_LABEL and phase == "no_contact"
     if not sync["valid"]:
         return 0., False
     if _no_contact(trial):
@@ -139,21 +143,30 @@ def _check(checkpoint):
         checkpoint()
 
 
-def _digest(path, checkpoint):
+def _digest(path, checkpoint, progress=None):
     result = hashlib.sha256()
+    size = path.stat().st_size
+    processed = 0
+    next_report = 32 * 1024 * 1024
     with path.open("rb") as stream:
         while chunk := stream.read(1024 * 1024):
             _check(checkpoint)
             result.update(chunk)
+            processed += len(chunk)
+            if progress and processed >= next_report:
+                progress({"bytes_processed": processed, "bytes_total": size})
+                next_report = processed + 32 * 1024 * 1024
     return result.hexdigest()
 
 
-def _read(path, checkpoint):
+def _read(path, checkpoint, progress=None):
     rows = []
     with path.open("r", encoding="utf-8-sig") as stream:
         for index, line in enumerate(stream):
             if index % 128 == 0:
                 _check(checkpoint)
+            if progress and index and index % 65536 == 0:
+                progress({"records_read": index})
             if not line.strip():
                 continue
             value = json.loads(line)
@@ -163,13 +176,15 @@ def _read(path, checkpoint):
     return rows
 
 
-def _annotation(row, events):
+def _annotation(row, events, event_stamps=None):
     """Original raw annotation wins; older raw records may use the saved event timeline."""
     value = row.get("experiment") if isinstance(row.get("experiment"), dict) else row
     if "baseline_id" in value:
         return value
     stamp = row.get("host_rx_monotonic_ns", 0)
-    index = bisect_left([event.get("host_rx_monotonic_ns", 0) for event in events], stamp + 1) - 1
+    if event_stamps is None:
+        event_stamps = [event.get("host_rx_monotonic_ns", 0) for event in events]
+    index = bisect_left(event_stamps, stamp + 1) - 1
     return events[index] if index >= 0 else {}
 
 
@@ -202,7 +217,7 @@ def _sample_rate(manifest):
     return manifest.get("settings", {}).get("sample_rate_hz")
 
 
-def _reference(baseline, spectra_by_id, *, allow_legacy=False):
+def _reference(baseline, spectra_by_id, *, allow_legacy=False, force_optional=False):
     reference = deepcopy(baseline.get("spectral_reference") or {})
     for key, flat in (("S0", "S0"), ("wavelength_nm", "wavelength_nm"), ("source_frame_ids", "source_frame_ids"),
                       ("source_stamps_ns", "source_stamps_ns"), ("reference_id", "spectral_reference_id"),
@@ -222,8 +237,9 @@ def _reference(baseline, spectra_by_id, *, allow_legacy=False):
                              source_stamps_ns=[row["host_rx_monotonic_ns"] for row in chosen],
                              reference_id="derived_" + canonical_digest([row["frame_id"] for row in chosen])[:20])
             derived = True
+    valid_force_zero = force_optional or _finite_vector(baseline.get("force_zero"), 6)
     if (not _finite_vector(reference.get("S0"), 512) or not _finite_vector(reference.get("wavelength_nm"), 512)
-            or not _finite_vector(baseline.get("force_zero"), 6) or not reference.get("reference_id")
+            or not valid_force_zero or not reference.get("reference_id")
             or not reference.get("stream_epoch") or baseline.get("unloaded_confirmed") is not True
             or type(reference.get("effective_ns")) is not int):
         raise ValueError("试次缺少真实 512 点无载参考、有效六轴零偏或明确无载证据")
@@ -372,10 +388,14 @@ def _no_contact_quality_evidence(trial, criteria, baseline, spectra, forces, *, 
     if type(end) is not int or end < finish:
         raise ValueError("无接触轮次缺少完整数据结束边界")
     selected_force = [row for row in forces if row.get("trial_id") == trial["trial_id"]
-                      and type(row.get("host_rx_monotonic_ns")) is int and row["host_rx_monotonic_ns"] <= end
-                      and row.get("phase") in {"preload", "no_contact", "recovery"}]
+                      and type(row.get("host_rx_monotonic_ns")) is int
+                      and row.get("phase") in {"preload", "no_contact"}
+                      and (row.get("phase") == "preload" or start <= row["host_rx_monotonic_ns"] <= finish)]
     if not selected_force:
         raise ValueError("无接触轮次缺少真实六轴源帧")
+    from .no_contact_quality import (ExcursionState, SUSTAINED_EXCURSION_LIMIT_FRAMES,
+                                     spectrum_affected_by_excursion, update_excursion)
+    has_spike_policy = "spike_frames" in metrics or "peak_sustained_excursion_frames" in metrics
     for row in selected_force:
         if (not _trusted(row, 6, "force_values") or row.get("duplicate_identity")
                 or row.get("baseline_id") != trial.get("baseline_id")
@@ -385,8 +405,31 @@ def _no_contact_quality_evidence(trial, criteria, baseline, spectra, forces, *, 
             raise ValueError("无接触标签缺少可信且边界一致的六轴源帧")
         corrected = [value - zero for value, zero in zip(row["force_values"], baseline["force_zero"])]
         norm = math.sqrt(sum(value * value for value in corrected[:3]))
-        if norm > norm_limit or any(abs(value) > limit for value, limit in zip(corrected, axis_limits)):
+        if (not has_spike_policy and (norm > norm_limit
+                or any(abs(value) > limit for value, limit in zip(corrected, axis_limits)))):
             raise ValueError("无接触标签的真实六轴源帧超出无载阈值，拒绝作为负类")
+    excursion = ExcursionState()
+    excursion_stamps = []
+    for row in selected_force:
+        if row.get("phase") != "no_contact":
+            continue
+        corrected = [value - zero for value, zero in zip(row["force_values"], baseline["force_zero"])]
+        norm = math.sqrt(sum(value * value for value in corrected[:3]))
+        exceeded = norm > norm_limit or any(abs(value) > limit for value, limit in zip(corrected, axis_limits))
+        sustained = update_excursion(excursion, exceeded)
+        if exceeded:
+            excursion.add_stamp(row["host_rx_monotonic_ns"])
+            excursion_stamps.append(row["host_rx_monotonic_ns"])
+        if has_spike_policy and sustained:
+            raise ValueError("无接触六轴源帧连续超限达到 5 帧")
+        if not has_spike_policy and exceeded:
+            raise ValueError("无接触标签的真实六轴源帧超出无载阈值，拒绝作为负类")
+    if has_spike_policy:
+        if (excursion.spike_frames != metrics.get("spike_frames")
+                or excursion.peak_consecutive != metrics.get("peak_sustained_excursion_frames")
+                or metrics.get("spike_exclusion_ms") != 45
+                or metrics.get("spike_exclusion_rule") != "synchronized_spectrum_endpoint_within_45ms"):
+            raise ValueError("无接触尖峰指标与原始六轴源帧不一致")
     recorded = [row for row in spectra if row.get("trial_id") == trial["trial_id"]
                 and row.get("phase") == "no_contact" and type(row.get("host_rx_monotonic_ns")) is int
                 and start <= row["host_rx_monotonic_ns"] <= finish
@@ -400,7 +443,8 @@ def _no_contact_quality_evidence(trial, criteria, baseline, spectra, forces, *, 
     count, longest, previous = 0, 0, None
     for row in recorded:
         stamp = row["host_rx_monotonic_ns"]
-        valid = align_force(row, force_ordered, force_times, baseline, criteria["sync_rule"])["valid"]
+        excluded = has_spike_policy and spectrum_affected_by_excursion(stamp, excursion_stamps)
+        valid = (not excluded and align_force(row, force_ordered, force_times, baseline, criteria["sync_rule"])["valid"])
         if not valid or previous is not None and not 0 < stamp - previous <= criteria["maximum_spectrum_gap_ms"] * 1e6:
             count = 0
         if valid:
@@ -662,6 +706,12 @@ def load_dataset(userdata, session_ids, options=None, *, checkpoint=None, progre
     rejected = Counter()
     for session_index, path in enumerate(paths):
         _check(checkpoint)
+        def report_progress(phase, **details):
+            if progress:
+                progress({"stage": "session", "session_index": session_index + 1,
+                          "session_count": len(paths), "phase": phase, **details})
+
+        report_progress("正在读取会话清单")
         manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8-sig"))
         if manifest.get("kind") != "9fbg_calibration_experiment_v1" or manifest.get("complete") is not True or manifest.get("error") or manifest.get("overflow", 0):
             raise ValueError("全谱训练只读取完整结束且无丢盘的会话：" + path.name)
@@ -669,10 +719,13 @@ def load_dataset(userdata, session_ids, options=None, *, checkpoint=None, progre
         compact = compact_data.is_compact(manifest)
         if compact and not drift:
             raise ValueError("寻峰漂移会话仅含九路峰心和漂移，不能训练 512 点全谱模型")
-        required_files = compact_data.FILES if compact else RAW_FILES
+        protocol = settings.get("acquisition_protocol", "guided_round_v1")
+        required_files = (compact_data.FILES if compact else
+                          {"raw_spectra.jsonl", "events.jsonl"}
+                          if protocol == SPECTRUM_ONLY_NO_CONTACT_PROTOCOL else RAW_FILES)
+        allowed_files = required_files | ({"results.jsonl", "raw_force.jsonl"} if protocol == SPECTRUM_ONLY_NO_CONTACT_PROTOCOL else set())
         optical_validator = compact_data.trusted_optical if compact else None
         static_axis = compact_data.axis_for(manifest) if compact else None
-        protocol = settings.get("acquisition_protocol", "guided_round_v1")
         if protocol not in SPECTRAL_PROTOCOLS and options.get("adapt_legacy_unloaded") is not True:
             raise ValueError("旧协议须明确启用真实采前无载参考适配，不能自动当作六维采集")
         if protocol in SPECTRAL_PROTOCOLS and _sample_rate(manifest) != 25:
@@ -680,32 +733,63 @@ def load_dataset(userdata, session_ids, options=None, *, checkpoint=None, progre
         criteria_key = "force_target_wrench_criteria" if protocol == TARGET_PROTOCOL else "timed_wrench_criteria"
         criteria = settings.get(criteria_key, {})
         sync_rule = criteria.get("sync_rule", SYNC_RULE) if protocol in SPECTRAL_PROTOCOLS else LEGACY_SYNC_RULE
-        if sync_rule != (SYNC_RULE if protocol in SPECTRAL_PROTOCOLS else LEGACY_SYNC_RULE):
+        if protocol != SPECTRUM_ONLY_NO_CONTACT_PROTOCOL and sync_rule != (SYNC_RULE if protocol in SPECTRAL_PROTOCOLS else LEGACY_SYNC_RULE):
             raise ValueError("六维同步规则版本或阈值不兼容")
-        if chosen_sync_rule is not None and sync_rule != chosen_sync_rule:
+        if protocol != SPECTRUM_ONLY_NO_CONTACT_PROTOCOL and chosen_sync_rule is not None and sync_rule != chosen_sync_rule:
             raise ValueError("不能在同一模型中混合不同六维同步规则")
-        chosen_sync_rule = deepcopy(sync_rule)
-        if not required_files.issubset(files) or compact and set(files) != required_files:
-            raise ValueError("全谱会话缺少原始四文件及哈希")
+        if protocol != SPECTRUM_ONLY_NO_CONTACT_PROTOCOL:
+            chosen_sync_rule = deepcopy(sync_rule)
+        if not required_files.issubset(files) or protocol == SPECTRUM_ONLY_NO_CONTACT_PROTOCOL and set(files) - allowed_files:
+            raise ValueError("全谱会话缺少所需原始文件或包含未知文件")
         for name in sorted(required_files):
-            if not isinstance(files[name], str) or _digest(path / name, checkpoint) != files[name]:
+            report_progress("正在核验 " + name)
+            if not isinstance(files[name], str) or _digest(
+                    path / name, checkpoint,
+                    progress=lambda record, file_name=name: report_progress("正在核验 " + file_name, **record)) != files[name]:
                 raise ValueError("全谱原始来源哈希不匹配：" + path.name + "/" + name)
-        signature = _physical(settings)
-        if physical is not None and signature != physical:
+        signature = (_physical(settings) if protocol != SPECTRUM_ONLY_NO_CONTACT_PROTOCOL
+                     else {"schema": "spectrum_only_no_contact_physical_v1",
+                           "finger_id": settings.get("finger_id"), "batch": settings.get("batch"),
+                           "conditions": deepcopy(settings.get("conditions") or {}),
+                           "coordinates": settings.get("coordinate_definition")})
+        if (protocol != SPECTRUM_ONLY_NO_CONTACT_PROTOCOL and physical is not None
+                and signature != physical):
             raise ValueError("不能混合不同样件、点阵、装夹或温度条件的六维会话")
-        physical = signature
-        events = sorted(_read(path / "events.jsonl", checkpoint), key=lambda row: row.get("host_rx_monotonic_ns", 0))
-        spectra = _read(path / ("optical_sources.jsonl" if compact else "raw_spectra.jsonl"), checkpoint)
-        forces = _read(path / "raw_force.jsonl", checkpoint)
+        if protocol != SPECTRUM_ONLY_NO_CONTACT_PROTOCOL:
+            physical = signature
+        report_progress("正在读取采集事件")
+        events = sorted(
+            _read(path / "events.jsonl", checkpoint,
+                  progress=lambda record: report_progress("正在读取采集事件", **record)),
+            key=lambda row: row.get("host_rx_monotonic_ns", 0))
+        event_stamps = [event.get("host_rx_monotonic_ns", 0) for event in events]
+        spectrum_file = "optical_sources.jsonl" if compact else "raw_spectra.jsonl"
+        report_progress("正在读取 " + spectrum_file)
+        spectra = _read(path / spectrum_file, checkpoint,
+                        progress=lambda record: report_progress("正在读取 " + spectrum_file, **record))
+        report_progress("正在读取原始六轴数据")
+        forces = ([] if protocol == SPECTRUM_ONLY_NO_CONTACT_PROTOCOL
+                  else _read(path / "raw_force.jsonl", checkpoint,
+                             progress=lambda record: report_progress("正在读取原始六轴数据", **record)))
+        total_annotation_rows = len(spectra) + len(forces)
+        report_progress("正在关联采集帧与试次标签", records_total=total_annotation_rows)
+        annotated = 0
         for rows in (spectra, forces):
             seen = set()
-            for row in rows:
-                annotation = _annotation(row, events)
+            for row_index, row in enumerate(rows):
+                if row_index % 65536 == 0:
+                    _check(checkpoint)
+                annotation = _annotation(row, events, event_stamps)
                 row.update({key: annotation.get(key) for key in ("trial_id", "baseline_id", "point_id", "phase")})
                 identity = (row.get("stream_epoch"), row.get("frame_id"))
                 if identity in seen:
                     row["duplicate_identity"] = True
                 seen.add(identity)
+                annotated += 1
+                if progress and annotated % 65536 == 0:
+                    progress({"stage": "session", "session_index": session_index + 1,
+                              "session_count": len(paths), "phase": "正在关联采集帧与试次标签",
+                              "records_read": annotated, "records_total": total_annotation_rows})
         spectra_by_id = {(row.get("stream_epoch"), row.get("frame_id")): row for row in spectra if not row.get("duplicate_identity")}
         peak_rows = _read(path / ("peak_frames.jsonl" if compact else "results.jsonl"), checkpoint) if drift else []
         features = (compact_data.features_from_rows(peak_rows, spectra_by_id, static_axis, checkpoint)
@@ -722,12 +806,20 @@ def load_dataset(userdata, session_ids, options=None, *, checkpoint=None, progre
                 trial_criteria = settings.get("no_contact_criteria", {}) if _no_contact(trial) else criteria
                 _target_quality_evidence(trial, trial_criteria, baselines.get(trial.get("baseline_id"), {}), spectra, forces,
                                          optical_validator=optical_validator)
+        if protocol == SPECTRUM_ONLY_NO_CONTACT_PROTOCOL:
+            for trial in accepted_trials.values():
+                if (trial.get("capture_origin") != "spectrum_only_no_force"
+                        or trial.get("quality", {}).get("criteria_version") != NO_CONTACT_SPECTRUM_QUALITY_VERSION
+                        or trial.get("quality", {}).get("accepted") is not True):
+                    raise ValueError("仅光谱无接触试次来源或质量版本无效")
         refs = {}
         for baseline_id in {trial.get("baseline_id") for trial in accepted_trials.values()}:
             if baseline_id not in baselines:
                 raise ValueError("完整试次缺少对应基线历史")
             refs[baseline_id] = (compact_data.baseline_reference(baselines[baseline_id], spectra_by_id, static_axis, forces)
-                if compact else _reference(baselines[baseline_id], spectra_by_id, allow_legacy=options.get("adapt_legacy_unloaded") is True))
+                if compact else _reference(baselines[baseline_id], spectra_by_id,
+                                           allow_legacy=options.get("adapt_legacy_unloaded") is True,
+                                           force_optional=protocol == SPECTRUM_ONLY_NO_CONTACT_PROTOCOL))
             if protocol == TARGET_PROTOCOL:
                 _target_baseline_evidence(baselines[baseline_id], refs[baseline_id], spectra, forces, trials, criteria,
                                           optical_validator=optical_validator)
@@ -746,15 +838,16 @@ def load_dataset(userdata, session_ids, options=None, *, checkpoint=None, progre
                                         "force_zero": deepcopy(baselines[baseline_id]["force_zero"]),
                                         "force_noise_axes": deepcopy(baselines[baseline_id].get("force_noise_axes"))})
         force_groups = defaultdict(list)
-        for row in forces:
-            if protocol == TARGET_PROTOCOL:
-                trial = trials.get(row.get("trial_id"), {})
-                end = trial.get("data_end_monotonic_ns")
-                force_stamp = row.get("host_rx_monotonic_ns")
-                if row.get("phase") == "saving" or type(end) is int and type(force_stamp) is int and force_stamp > end:
-                    continue
-            if not row.get("duplicate_identity") and type(row.get("host_rx_monotonic_ns")) is int:
-                force_groups[(row.get("trial_id"), row.get("baseline_id"), row.get("stream_epoch"))].append(row)
+        if protocol != SPECTRUM_ONLY_NO_CONTACT_PROTOCOL:
+            for row in forces:
+                if protocol == TARGET_PROTOCOL:
+                    trial = trials.get(row.get("trial_id"), {})
+                    end = trial.get("data_end_monotonic_ns")
+                    force_stamp = row.get("host_rx_monotonic_ns")
+                    if row.get("phase") == "saving" or type(end) is int and type(force_stamp) is int and force_stamp > end:
+                        continue
+                if not row.get("duplicate_identity") and type(row.get("host_rx_monotonic_ns")) is int:
+                    force_groups[(row.get("trial_id"), row.get("baseline_id"), row.get("stream_epoch"))].append(row)
         for rows in force_groups.values():
             rows.sort(key=lambda row: row["host_rx_monotonic_ns"])
         trial_rows = defaultdict(list)
@@ -840,7 +933,10 @@ def load_dataset(userdata, session_ids, options=None, *, checkpoint=None, progre
                     rejected["spectrum_gap_or_order"] += 1
                     run = []
                 last_stamp = stamp
-                sync = align_force(row, force_rows, force_times, baseline, chosen_sync_rule)
+                if protocol == SPECTRUM_ONLY_NO_CONTACT_PROTOCOL:
+                    sync = {"valid": False, "reason": "six_axis_not_collected", "corrected": [0.] * 6}
+                else:
+                    sync = align_force(row, force_rows, force_times, baseline, chosen_sync_rule)
                 if not sync["valid"]:
                     rejected[sync["reason"]] += 1
                 values = sync.get("corrected", [0.] * 6)
@@ -864,6 +960,7 @@ def load_dataset(userdata, session_ids, options=None, *, checkpoint=None, progre
                     last = run[-1]
                     if ((last["position_valid"] and options.get("position_loss_weight", 1) > 0) or
                             (last["contact_valid"] and options.get("contact_loss_weight", 1) > 0) or
+                            (protocol == SPECTRUM_ONLY_NO_CONTACT_PROTOCOL and last["contact_valid"]) or
                             (last["wrench_valid"] and options.get("wrench_loss_weight", 1) > 0 and
                              (protocol != TARGET_PROTOCOL or last["position_valid"]))):
                         group["optimization_eligible"] = True
@@ -915,7 +1012,12 @@ def load_dataset(userdata, session_ids, options=None, *, checkpoint=None, progre
             "wavelength_nm": axis, "preprocessing": preprocessing, "sample_rate_hz": sample_rate,
             "references": references_info, "rejected": dict(rejected), "sync_rule": chosen_sync_rule,
             "acquisition_provenance": {"sources": sources, "physical_definition": physical,
-                                       "training_conditions": physical["conditions"], "hardware_delay": "uncalibrated"}}
+                                       "training_conditions": (physical["conditions"] if physical else
+                                            {"schema": "spectrum_only_no_contact_conditions_v1",
+                                             "finger_id": settings.get("finger_id"),
+                                             "batch": settings.get("batch"),
+                                             "conditions": deepcopy(settings.get("conditions") or {})}),
+                                       "hardware_delay": "uncalibrated"}}
     if drift:
         from .drift_features import FBG_IDS
         data.update(input_kind="delta_lambda_9", fbg_ids=list(FBG_IDS), peak_definition=peak_definition)
