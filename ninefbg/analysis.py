@@ -18,7 +18,29 @@ from .capture_setup import setup_allows_trial
 from .tracking import ALGORITHM_VERSION
 
 
-_METHOD_LABELS = {"linear": "加权最小二乘", "mlp": "小型 MLP", "spectral_gru": "全谱 MLP＋GRU（六维力）", "drift_gru": "寻峰漂移 MLP＋GRU（六维力）"}
+_METHOD_LABELS = {"linear": "加权最小二乘", "mlp": "小型 MLP", "spectral_gru": "全谱 MLP＋GRU（六维力）", "drift_gru": "寻峰漂移 MLP＋GRU（六维力）", "timexer_forecast": "TimeXer（六轴力预测实验）", "tsmixer_forecast": "TSMixer（六轴力预测实验）"}
+
+
+def _repair_tsmixer_point_coverage(metadata):
+    point_definition = metadata.get("point_recognition")
+    expected_labels = [f"P{index:02d}" for index in range(1, 26)] + ["NO_CONTACT"]
+    if (not isinstance(point_definition, dict) or point_definition.get("class_count") != 26
+            or point_definition.get("label_order") != expected_labels):
+        return False
+    train_metrics = ((metadata.get("evaluation") or {}).get("train") or {}).get("point_recognition")
+    matrix = train_metrics.get("confusion_matrix") if isinstance(train_metrics, dict) else None
+    if (not isinstance(matrix, list) or len(matrix) != 26
+            or any(not isinstance(row, list) or len(row) != 26
+                   or any(type(count) is not int or count < 0 for count in row) for row in matrix)):
+        return False
+    untrained = [label for label, row in zip(expected_labels, matrix) if sum(row) == 0]
+    point_definition["untrained_classes"] = untrained
+    for split_name in ("train", "validation"):
+        split = (metadata.get("evaluation") or {}).get(split_name) or {}
+        point_metrics = split.get("point_recognition") if isinstance(split, dict) else None
+        if isinstance(point_metrics, dict):
+            point_metrics["untrained_classes"] = list(untrained)
+    return True
 
 
 def _id(value):
@@ -329,6 +351,27 @@ class AnalysisController:
         self.busy, self.error, self.report = False, None, None
         self.job_id = self.report_id = self.model_id = None
         self.bundle = None
+        self.forecast_model = None
+        self._forecast_predictor = None
+        self._forecast_has_point_head = False
+        self.forecast_metadata = None
+        self.forecast_frames = []
+        self.forecast_seen = set()
+        self.forecast_epoch = None
+        self.forecast_force_epoch = None
+        self._forecast_force_frames = []
+        self._forecast_history_frames = []
+        self._forecast_pending_comparisons = []
+        self._forecast_comparison = None
+        self._forecast_paired_ids = set()
+        self.forecast_reference = None
+        self.forecast_reference_request = None
+        self.forecast_reference_spectra = []
+        self.forecast_reference_forces = []
+        self.forecast_generation = 0
+        self._forecast_pending_input = None
+        self._forecast_worker_active = False
+        self.forecast_prediction = {"schema": "timexer_forecast_prediction_v1", "status": "尚未载入", "valid": False}
         self.inference_active = False
         self._inference_stopped = False
         self._inference_generation = 0
@@ -350,12 +393,15 @@ class AnalysisController:
     def is_spectral(self):
         return bool(self.bundle and self.bundle.get("model_kind") == "spectral_gru")
 
+    def is_timexer(self):
+        return self.forecast_metadata is not None
+
     def _refresh_spectral_training(self):
         with self.lock:
             if self._spectral_starting:
                 return
             manager = self.spectral_training
-            if manager is None or self.training.get("method") not in {"spectral_gru", "drift_gru"}:
+            if manager is None or self.training.get("method") not in {"spectral_gru", "drift_gru", "timexer_forecast", "tsmixer_forecast"}:
                 return
             revision = self._training_snapshot_revision if self._training_snapshot_manager is manager else None
         # The manager can copy a large final evaluation. It must not hold the
@@ -368,7 +414,7 @@ class AnalysisController:
             revision, status = None, manager.status()
         training, progress = deepcopy(status), deepcopy(status)
         with self.lock:
-            if self._spectral_starting or self.spectral_training is not manager or self.training.get("method") not in {"spectral_gru", "drift_gru"}:
+            if self._spectral_starting or self.spectral_training is not manager or self.training.get("method") not in {"spectral_gru", "drift_gru", "timexer_forecast", "tsmixer_forecast"}:
                 return
             if (self._training_snapshot_manager is manager and revision is not None
                     and self._training_snapshot_revision is not None and revision < self._training_snapshot_revision):
@@ -381,7 +427,7 @@ class AnalysisController:
     def training_control(self, action, reason="user"):
         if isinstance(reason, str) and reason.startswith("acquisition:"):
             reason = "acquisition"
-        if self.spectral_training is None or self.training.get("method") not in {"spectral_gru", "drift_gru"}:
+        if self.spectral_training is None or self.training.get("method") not in {"spectral_gru", "drift_gru", "timexer_forecast", "tsmixer_forecast"}:
             if reason == "acquisition":
                 return deepcopy(self.training)
             raise ValueError("仅 MLP＋GRU 任务支持暂停、继续或取消")
@@ -402,55 +448,10 @@ class AnalysisController:
 
     def on_spectrum(self, frame):
         self.spectral_runtime.submit(frame)
-
-    def on_result(self, frame, annotation=None):
-        self.spectral_runtime.submit_result(frame, annotation)
-
-    def stop_inference(self):
-        with self.lock:
-            self.inference_active = False
-            self._inference_stopped = True
-            self._inference_generation += 1
-            self.spectral_runtime.stop_inference()
-            self._reset_truth_zero()
-            reason = "推理已结束，请重新载入模型并明确确认无接触后建立新参考"
-            self.test_reference["reason"] = self.truth_zero["reason"] = reason
-
-    def require_reference_enabled(self):
-        with self.lock:
-            if self._inference_stopped and self.bundle is not None:
-                raise ValueError("推理已结束，请先重新载入模型，再确认无接触并建立新参考")
-
-    def _inactive_prediction(self):
-        return {"valid": False, "status": "已结束" if self._inference_stopped else "尚未开始",
-                "point_id": None, "force_N": None, "raw_force_N": None,
-                "truth_force_N": None, "error_N": None, "wrench_pred": None,
-                "wrench_truth": None, "wrench_error": None, "force_norm_N": None,
-                "contact": False, "comparison_ready": False, "formal_ready": False,
-                "reason": "推理已结束，请重新载入模型并明确确认无接触后建立新参考" if self._inference_stopped
-                          else "请载入模型，并明确确认无接触后建立独立推理参考"}
-
-    def request_truth_zero(self, context):
-        with self.lock:
-            self.require_reference_enabled()
-            force = context.get("force") or {}
-            tracker, frame = context.get("tracker") or {}, context.get("frame") or {}
-            requested_ns = time.perf_counter_ns()
-            self.test_reference = {"ready": False, "pending": True, "requested_ns": requested_ns,
-                                   "previous_reference_version": tracker.get("reference_version", 0),
-                                   "reference_version": None,
-                                   "epoch": frame.get("stream_epoch", tracker.get("stream_epoch")),
-                                   "algorithm_version": tracker.get("algorithm_version"),
-                                   "config_version": tracker.get("config_version"),
-                                   "reason": "等待本次明确无载后的新光学参考"}
-            self.truth_zero = {"ready": False, "count": 0, "pending": bool(context.get("force_connected")),
-                               "requested_ns": requested_ns, "epoch": force.get("stream_epoch"),
-                               "force_sign": (self.bundle or {}).get("acquisition_provenance", {}).get("physical_definition", {}).get("force_sign", -1), "reason": "收集无载六轴零点" if context.get("force_connected") else "未连接 PX6D；仅建立 FBG 测试参考"}
-            self._zero_samples, self._zero_seen = [], set()
-            if self.is_spectral():
-                self.spectral_runtime.request_reference(True, frame.get("stream_epoch"), requested_ns=requested_ns)
+        self._forecast_submit_spectrum(frame)
 
     def on_force(self, frame):
+        self._forecast_on_force(frame)
         with self.lock:
             zero = self.truth_zero
             if not zero.get("pending"):
@@ -461,7 +462,11 @@ class AnalysisController:
                 return
             key = (epoch, frame.get("frame_id"))
             values = frame.get("force_values")
-            if frame.get("source_kind") != "hardware" or frame.get("time_quality") not in {"host_rx_approx", "hardware_mapped"} or frame.get("valid") is False or frame.get("stale") is True or type(stamp) is not int or stamp <= zero["requested_ns"] or key in self._zero_seen or type(frame.get("frame_id")) not in (int, str) or not isinstance(values, list) or len(values) != 6 or not all(type(x) in (int, float) and math.isfinite(x) for x in values):
+            if (frame.get("source_kind") != "hardware" or frame.get("time_quality") not in {"host_rx_approx", "hardware_mapped"}
+                    or frame.get("valid") is False or frame.get("stale") is True or type(stamp) is not int
+                    or stamp <= zero["requested_ns"] or key in self._zero_seen
+                    or type(frame.get("frame_id")) not in (int, str) or not isinstance(values, list)
+                    or len(values) != 6 or not all(type(x) in (int, float) and math.isfinite(x) for x in values)):
                 return
             if self._zero_samples and stamp <= self._zero_samples[-1][0]:
                 zero.update(pending=False, ready=False, reason="六轴时间回退，需重新确认无载")
@@ -481,9 +486,385 @@ class AnalysisController:
                     trigger="operator_unloaded_confirmation", zero_id="Z" + uuid.uuid4().hex,
                     reason="六轴无载测试零点已建立")
 
+    def _forecast_on_force(self, frame):
+        should_predict = False
+        with self.lock:
+            if not self.inference_active or self.forecast_metadata is None:
+                return
+            stamp, epoch = frame.get("host_rx_monotonic_ns"), frame.get("stream_epoch")
+            values = frame.get("force_values")
+            if (frame.get("source_kind") != "hardware" or frame.get("time_quality") not in {"host_rx_approx", "hardware_mapped"}
+                    or frame.get("valid") is False or frame.get("stale") is True or type(stamp) is not int
+                    or not isinstance(values, list) or len(values) != 6
+                    or frame.get("axes") != ["Fx", "Fy", "Fz", "Mx", "My", "Mz"]
+                    or frame.get("units") != ["N", "N", "N", "N·m", "N·m", "N·m"]
+                    or not all(type(value) in (int, float) and math.isfinite(value) for value in values)):
+                return
+            if self.forecast_force_epoch != epoch:
+                self.forecast_force_epoch = epoch
+                self._forecast_force_frames = []
+                request = self.forecast_reference_request
+                if request and request.get("force_epoch") != epoch:
+                    self.forecast_reference_request = None
+                    self.forecast_reference_forces = []
+                self.forecast_reference = None
+                self._reset_forecast_history("PX6D 采集时段改变，请重新确认无接触参考")
+            if self._forecast_force_frames:
+                gap = stamp - self._forecast_force_frames[-1]["stamp"]
+                if gap <= 0:
+                    self._forecast_force_frames = []
+                    self.forecast_reference = None
+                    self._reset_forecast_history("PX6D 时间回退，重新建立无载参考")
+                    return
+                if gap > 60_000_000:
+                    self._forecast_force_frames = []
+                    self._reset_forecast_history("PX6D 源帧间断，重新预热")
+            row = {"stamp": stamp, "epoch": epoch, "values": list(values), "frame_id": frame.get("frame_id")}
+            request = self.forecast_reference_request
+            if request and stamp >= request["requested_ns"] and epoch == request["force_epoch"]:
+                if self.forecast_reference_forces:
+                    gap = stamp - self.forecast_reference_forces[-1]["stamp"]
+                    if gap <= 0 or gap > 60_000_000:
+                        self.forecast_reference_forces = []
+                        self._reset_forecast_history("PX6D 无载参考采样时间间断，请重新确认")
+                        return
+                self.forecast_reference_forces.append(row)
+                self._try_finish_forecast_reference()
+            elif self.forecast_reference and stamp >= self.forecast_reference["effective_ns"]:
+                self._forecast_force_frames.append(row)
+                self._forecast_force_frames = self._forecast_force_frames[-4096:]
+                self._forecast_history_frames.append(row)
+                self._forecast_history_frames = self._forecast_history_frames[-512:]
+                self._forecast_match_force(row)
+                should_predict = True
+        if should_predict:
+            self._forecast_try_predict()
+
+    def _forecast_submit_spectrum(self, frame):
+        should_predict = False
+        with self.lock:
+            metadata = self.forecast_metadata
+            if not self.inference_active or metadata is None:
+                return
+            stamp, epoch = frame.get("host_rx_monotonic_ns"), frame.get("stream_epoch")
+            identity = (epoch, frame.get("frame_id"))
+            if (frame.get("source_kind") != "hardware" or frame.get("time_quality") not in {"host_rx_approx", "hardware_mapped"}
+                    or frame.get("valid") is False or type(stamp) is not int or not epoch
+                    or identity in self.forecast_seen or not isinstance(frame.get("intensity"), list)
+                    or len(frame["intensity"]) != 512 or not all(type(x) in (int, float) and math.isfinite(x) for x in frame["intensity"])):
+                return
+            if self.forecast_epoch != epoch:
+                self.forecast_epoch = epoch
+                self.forecast_seen.clear()
+                requested = self.forecast_reference_request
+                if requested and requested.get("optical_epoch") != epoch:
+                    self.forecast_reference_request = None
+                    self.forecast_reference_spectra = []
+                self.forecast_reference = None
+                self._reset_forecast_history("光谱采集时段改变，请重新确认无接触参考")
+            self.forecast_seen.add(identity)
+            requested = self.forecast_reference_request
+            if requested and stamp >= requested["requested_ns"] and epoch == requested["optical_epoch"]:
+                if self.forecast_reference_spectra:
+                    gap = stamp - self.forecast_reference_spectra[-1]["host_rx_monotonic_ns"]
+                    max_gap = metadata["training_options"]["max_spectrum_gap_ms"] * 1e6
+                    if gap <= 0 or gap > max_gap:
+                        self.forecast_reference_spectra = []
+                        self._reset_forecast_history("光谱无载参考采样间断，请重新确认")
+                        return
+                self.forecast_reference_spectra.append(deepcopy(frame))
+                self._try_finish_forecast_reference()
+                return
+            reference = self.forecast_reference
+            if reference is None or stamp < reference["effective_ns"]:
+                return
+            if frame.get("wavelength_nm") != reference["wavelength_nm"] or frame.get("preprocessing", {}) != reference["preprocessing"]:
+                self.forecast_reference = None
+                self._reset_forecast_history("波长轴或预处理配置改变，请重新建立无载参考")
+                return
+            if self.forecast_frames:
+                gap = stamp - self.forecast_frames[-1]["stamp"]
+                max_gap = metadata["training_options"]["max_spectrum_gap_ms"] * 1e6
+                if gap <= 0:
+                    self._reset_forecast_history("光谱时间回退，重新预热")
+                    return
+                if gap > max_gap:
+                    self._reset_forecast_history("光谱源帧间断，重新预热")
+            delta = [float(a) - b for a, b in zip(frame["intensity"], reference["S0"])]
+            self.forecast_frames.append({"stamp": stamp, "epoch": epoch, "frame_id": frame.get("frame_id"), "delta": delta})
+            self.forecast_frames = self.forecast_frames[-metadata["history_length"]:]
+            should_predict = True
+        if should_predict:
+            self._forecast_try_predict()
+
+    def _forecast_match_force(self, row):
+        if not self._forecast_pending_comparisons or not self.forecast_reference:
+            return
+        pending = []
+        for candidate in self._forecast_pending_comparisons:
+            delta = row["stamp"] - candidate["target_ns"]
+            if delta < -10_000_000:
+                pending.append(candidate)
+            elif abs(delta) <= 10_000_000:
+                actual = [value - zero for value, zero in zip(row["values"], self.forecast_reference["force_zero"])]
+                predicted = candidate["values"]
+                self._forecast_comparison = {
+                    "source_end_monotonic_ns": candidate["source_end_ns"],
+                    "comparison_target_ns": candidate["target_ns"],
+                    "comparison_force_frame_id": row["frame_id"],
+                    "comparison_force_stamp_ns": row["stamp"],
+                    "wrench_pred": predicted, "wrench_truth": actual,
+                    "wrench_error": [estimate - measured for estimate, measured in zip(predicted, actual)],
+                }
+        self._forecast_pending_comparisons = pending
+
+    def _try_finish_forecast_reference(self):
+        request = self.forecast_reference_request
+        if not request or len(self.forecast_reference_spectra) < 12 or len(self.forecast_reference_forces) < 12:
+            return
+        spectra = self.forecast_reference_spectra
+        forces = self.forecast_reference_forces
+        if (spectra[-1]["host_rx_monotonic_ns"] - spectra[0]["host_rx_monotonic_ns"] < 400_000_000
+                or forces[-1]["stamp"] - forces[0]["stamp"] < 400_000_000):
+            return
+        import numpy as np
+        selected_spectra = [spectra[round(i * (len(spectra)-1) / 11)] for i in range(12)]
+        selected_forces = [forces[round(i * (len(forces)-1) / 11)] for i in range(12)]
+        axis = selected_spectra[0].get("wavelength_nm")
+        preprocessing = selected_spectra[0].get("preprocessing", {})
+        if any(row.get("wavelength_nm") != axis or row.get("preprocessing", {}) != preprocessing for row in selected_spectra):
+            self.forecast_reference_request = None
+            self.forecast_prediction = {"schema": "timexer_forecast_prediction_v1", "status": "参考失败", "valid": False,
+                                        "reason": "无载参考期间波长轴或预处理配置改变"}
+            return
+        offsets = np.median(np.asarray([row["force_values"] if "force_values" in row else row["values"] for row in selected_forces], dtype=np.float64), axis=0)
+        self.forecast_reference = {"schema": "timexer_live_reference_v1", "S0": np.median(np.asarray([row["intensity"] for row in selected_spectra], dtype=np.float64), axis=0).tolist(),
+                                   "wavelength_nm": deepcopy(axis), "preprocessing": deepcopy(preprocessing),
+                                   "effective_ns": max(selected_spectra[-1]["host_rx_monotonic_ns"], selected_forces[-1]["stamp"]),
+                                   "force_zero": offsets.tolist(), "trigger": "operator_unloaded_confirmation"}
+        self.forecast_reference_request = None
+        self.forecast_reference_spectra = []
+        self.forecast_reference_forces = []
+        self._forecast_force_frames = sorted(forces, key=lambda row: row["stamp"])[-4096:]
+        self._forecast_history_frames = deepcopy(self._forecast_force_frames[-512:])
+        self._reset_forecast_history("无载参考已建立，开始连续历史预热")
+
+    def _forecast_try_predict(self):
+        with self.lock:
+            metadata, reference = self.forecast_metadata, self.forecast_reference
+            if not self.inference_active or metadata is None or reference is None or len(self.forecast_frames) < metadata["history_length"]:
+                return
+            spectra = deepcopy(self.forecast_frames[-metadata["history_length"]:])
+            forces = deepcopy(self._forecast_force_frames)
+            generation = self.forecast_generation
+            model = self.forecast_model
+            predictor = self._forecast_predictor
+        from bisect import bisect_left
+        aligned = []
+        for spectrum in spectra:
+            times = [row["stamp"] for row in forces]
+            index = bisect_left(times, spectrum["stamp"])
+            if index < len(times) and times[index] == spectrum["stamp"]:
+                aligned.append(forces[index]["values"])
+            elif 0 < index < len(times):
+                left, right = forces[index-1], forces[index]
+                gap = right["stamp"] - left["stamp"]
+                if gap <= 0 or gap > 60_000_000 or max(spectrum["stamp"]-left["stamp"], right["stamp"]-spectrum["stamp"]) > 45_000_000:
+                    return
+                fraction = (spectrum["stamp"]-left["stamp"]) / gap
+                aligned.append([a+(b-a)*fraction for a,b in zip(left["values"], right["values"])])
+            else:
+                return
+        import numpy as np
+        batch = np.asarray([[*row["delta"], *(np.asarray(wrench)-np.asarray(reference["force_zero"]))]
+                            for row, wrench in zip(spectra, aligned)], dtype=np.float32)
+        with self.lock:
+            if generation != self.forecast_generation or not self.inference_active:
+                return
+            self._forecast_pending_input = (generation, batch, spectra, metadata, predictor, model)
+            if self._forecast_worker_active:
+                return
+            self._forecast_worker_active = True
+            worker = threading.Thread(target=self._forecast_worker, name="9FBG-timexer-live-predict", daemon=True)
+            worker.start()
+
+    def _forecast_worker(self):
+        import numpy as np
+        while True:
+            with self.lock:
+                pending = self._forecast_pending_input
+                self._forecast_pending_input = None
+                if pending is None:
+                    self._forecast_worker_active = False
+                    return
+            generation, batch, spectra, metadata, predictor, model = pending
+            try:
+                normalization = metadata["normalization"]
+                normalized = (batch - np.asarray(normalization["x_mean"], dtype=np.float32)) / np.asarray(normalization["x_scale"], dtype=np.float32)
+                if predictor is None:
+                    import torch
+                    with torch.inference_mode():
+                        network_output = model(torch.from_numpy(normalized[None, ...]))
+                    if isinstance(network_output, (tuple, list)) and len(network_output) == 2:
+                        wrench_output = network_output[0].detach().cpu().numpy()[0]
+                        point_output = network_output[1].detach().cpu().numpy()[0]
+                    else:
+                        wrench_output = network_output.detach().cpu().numpy()[0]
+                        point_output = None
+                else:
+                    predicted_output = predictor(normalized[None, ...])
+                    if isinstance(predicted_output, (tuple, list)) and len(predicted_output) == 2:
+                        wrench_output, point_output = (np.asarray(item)[0] for item in predicted_output)
+                    else:
+                        wrench_output, point_output = np.asarray(predicted_output)[0], None
+                predicted = wrench_output * np.asarray(normalization["y_scale"], dtype=np.float32) + np.asarray(normalization["y_mean"], dtype=np.float32)
+                recognition = None
+                if point_output is not None:
+                    from .timexer_labels import decode_point_logits
+                    recognition = decode_point_logits(point_output, minimum_confidence=metadata.get("point_recognition", {}).get("minimum_confidence", 0.0))
+                result = {"schema": "timexer_forecast_prediction_v1", "status": "有效未来预测",
+                    "valid": True, "formal_ready": False, "comparison_ready": False,
+                    "recognition_has_head": point_output is not None, "model_id": metadata["model_id"],
+                    "model_sha256": metadata["model_sha256"], "axes": ["Fx", "Fy", "Fz", "Mx", "My", "Mz"],
+                    "units": ["N", "N", "N", "N·m", "N·m", "N·m"], "history_length": metadata["history_length"],
+                    "prediction_length": metadata["prediction_length"], "sample_rate_hz": metadata["sample_rate_hz"],
+                    "forecast_wrench": predicted.tolist(), "source_frame_ids": [row["frame_id"] for row in spectra],
+                    "source_end_monotonic_ns": spectra[-1]["stamp"], "forecast_horizon_s": metadata["prediction_length"] / metadata["sample_rate_hz"],
+                    "reason": "研究用途未来六轴预测；不是当前测量或精度验证结果"}
+                if recognition is not None:
+                    class_label = recognition["labels"][recognition["class_index"]]
+                    class_id = recognition["point_id"]
+                    untrained = metadata.get("point_recognition", {}).get("untrained_classes", [])
+                    recognition_trained = class_label not in untrained
+                    result.update(point_logits_class=recognition["class_index"],
+                                  point_candidate_id=class_id,
+                                  recognized_point_id=class_id if recognition_trained and recognition["accepted"] else None,
+                                  recognized_contact=recognition["contact"] if recognition_trained and recognition["accepted"] else None,
+                                  recognition_confidence=recognition["confidence"],
+                                  recognition_valid=recognition["accepted"] and recognition_trained,
+                                  recognition_status=("有效点位识别" if recognition_trained and recognition["contact"] and recognition["accepted"] else
+                                                      "模型判为无接触" if recognition_trained and not recognition["contact"] and recognition["accepted"] else
+                                                      "点位类别未参与训练" if not recognition_trained else "识别置信度不足"),
+                                  recognition_source=("tsmixer_v1" if metadata.get("method") == "tsmixer_forecast" else "timexer_v2") + "_trained_history_spectrum_and_wrench",
+                                  recognition_trained_classes=[label for label in recognition["labels"] if label not in untrained])
+                else:
+                    result.update(recognition_valid=False, recognition_status="该旧版 TimeXer 模型不含识别头",
+                                  recognition_source=None, point_candidate_id=None,
+                                  recognized_point_id=None, recognition_confidence=None)
+            except Exception as exc:
+                result = {"schema": "timexer_forecast_prediction_v1", "status": "预测失败", "valid": False,
+                          "formal_ready": False, "comparison_ready": False, "reason": str(exc)}
+            with self.lock:
+                if generation == self.forecast_generation and self.inference_active:
+                    self.forecast_prediction = result
+                    if result.get("valid") and result.get("forecast_wrench") and metadata["sample_rate_hz"] > 0:
+                        first = result["forecast_wrench"][0]
+                        if isinstance(first, list) and len(first) == 6 and all(type(v) in (int, float) and math.isfinite(v) for v in first):
+                            candidate = {"source_end_ns": result["source_end_monotonic_ns"],
+                                        "target_ns": result["source_end_monotonic_ns"] + round(1e9 / metadata["sample_rate_hz"]),
+                                        "values": list(first)}
+                            matched = next((row for row in reversed(self._forecast_force_frames)
+                                            if abs(row["stamp"] - candidate["target_ns"]) <= 10_000_000), None)
+                            if matched is not None:
+                                self._forecast_match_force(matched)
+                                if self._forecast_comparison is None or self._forecast_comparison.get("source_end_monotonic_ns") != candidate["source_end_ns"]:
+                                    actual = [value - zero for value, zero in zip(matched["values"], self.forecast_reference["force_zero"])]
+                                    self._forecast_comparison = {
+                                        "source_end_monotonic_ns": candidate["source_end_ns"],
+                                        "comparison_target_ns": candidate["target_ns"],
+                                        "comparison_force_frame_id": matched["frame_id"],
+                                        "comparison_force_stamp_ns": matched["stamp"],
+                                        "wrench_pred": candidate["values"], "wrench_truth": actual,
+                                        "wrench_error": [estimate - measured for estimate, measured in zip(candidate["values"], actual)],
+                                    }
+                            else:
+                                self._forecast_pending_comparisons.append(candidate)
+                                self._forecast_pending_comparisons = self._forecast_pending_comparisons[-32:]
+                    self._forecast_comparison = None
+
+    def _reset_forecast_history(self, reason):
+        self.forecast_generation += 1
+        self.forecast_frames = []
+        self._forecast_force_frames = []
+        self._forecast_history_frames = []
+        self._forecast_pending_comparisons = []
+        self._forecast_comparison = None
+        self._forecast_pending_input = None
+        self.forecast_prediction = {"schema": "timexer_forecast_prediction_v1", "status": "预热中", "valid": False,
+                                    "formal_ready": False, "comparison_ready": False, "reason": reason}
+
+    def on_result(self, frame, annotation=None):
+        self.spectral_runtime.submit_result(frame, annotation)
+
+    def stop_inference(self):
+        with self.lock:
+            self.inference_active = False
+            self._inference_stopped = True
+            self._inference_generation += 1
+            self.spectral_runtime.stop_inference()
+            self.forecast_model = None
+            self._forecast_predictor = None
+            self.forecast_reference = self.forecast_reference_request = None
+            self.forecast_frames = []
+            self.forecast_reference_spectra = self.forecast_reference_forces = []
+            self._forecast_force_frames = []
+            self._forecast_history_frames = []
+            self._forecast_pending_comparisons = []
+            self._forecast_comparison = None
+            self.forecast_generation += 1
+            self.forecast_prediction = {"schema": "timexer_forecast_prediction_v1", "status": "已结束", "valid": False,
+                                        "formal_ready": False, "comparison_ready": False,
+                                        "reason": "实时预测已结束，请重新载入模型并建立参考"}
+            self._reset_truth_zero()
+            reason = "推理已结束，请重新载入模型并明确确认无接触后建立新参考"
+            self.test_reference["reason"] = self.truth_zero["reason"] = reason
+
+    def require_reference_enabled(self):
+        with self.lock:
+            if self._inference_stopped and (self.bundle is not None or self.forecast_metadata is not None):
+                raise ValueError("推理已结束，请先重新载入模型，再确认无接触并建立新参考")
+
+    def _inactive_prediction(self):
+        return {"valid": False, "status": "已结束" if self._inference_stopped else "尚未开始",
+                "point_id": None, "force_N": None, "raw_force_N": None,
+                "truth_force_N": None, "error_N": None, "wrench_pred": None,
+                "wrench_truth": None, "wrench_error": None, "force_norm_N": None,
+                "contact": False, "comparison_ready": False, "formal_ready": False,
+                "reason": "推理已结束，请重新载入模型并明确确认无接触后建立新参考" if self._inference_stopped
+                          else "请载入模型，并明确确认无接触后建立独立推理参考"}
+
+    def request_truth_zero(self, context):
+        with self.lock:
+            self.require_reference_enabled()
+            force = context.get("force") or {}
+            tracker, frame = context.get("tracker") or {}, context.get("frame") or {}
+            requested_ns = time.perf_counter_ns()
+            if self.is_timexer() and (not force or force.get("stale") or not context.get("force_connected")):
+                raise ValueError("TimeXer 实时预测需要已连接且新鲜的 PX6D 六轴源")
+            self.test_reference = {"ready": False, "pending": True, "requested_ns": requested_ns,
+                                   "previous_reference_version": tracker.get("reference_version", 0),
+                                   "reference_version": None,
+                                   "epoch": frame.get("stream_epoch", tracker.get("stream_epoch")),
+                                   "algorithm_version": tracker.get("algorithm_version"),
+                                   "config_version": tracker.get("config_version"),
+                                   "reason": "等待本次明确无载后的新光学参考"}
+            self.truth_zero = {"ready": False, "count": 0, "pending": bool(context.get("force_connected")),
+                               "requested_ns": requested_ns, "epoch": force.get("stream_epoch"),
+                               "force_sign": (self.bundle or {}).get("acquisition_provenance", {}).get("physical_definition", {}).get("force_sign", -1), "reason": "收集无载六轴零点" if context.get("force_connected") else "未连接 PX6D；仅建立 FBG 测试参考"}
+            self._zero_samples, self._zero_seen = [], set()
+            if self.is_spectral():
+                self.spectral_runtime.request_reference(True, frame.get("stream_epoch"), requested_ns=requested_ns)
+            elif self.is_timexer():
+                self.forecast_reference = None
+                self.forecast_reference_request = {"requested_ns": requested_ns,
+                    "optical_epoch": frame.get("stream_epoch"), "force_epoch": force.get("stream_epoch")}
+                self.forecast_reference_spectra = []
+                self.forecast_reference_forces = []
+                self._reset_forecast_history("正在采集无载光谱与六轴参考")
+
     def models(self):
         result = []
-        from .model_history import model_path
+        from .model_history import model_path, _describe
         from .spectral_model import validate_metadata
         spectral = self.userdata / "spectral_models"
         if spectral.is_dir() and not spectral.is_symlink() and not (hasattr(spectral, "is_junction") and spectral.is_junction()):
@@ -506,6 +887,29 @@ class AnalysisController:
                         "formal_ready": False, "research_only": True, "point_ids": data["trained_point_ids"],
                         "source_session_ids": [source["session_id"] for source in sources], "source_records": sources,
                         "model_sha256": data["model_sha256"], "scope": "trained_points_spectral_research_only"})
+                except (ValueError, OSError, TypeError, KeyError):
+                    continue
+        for directory_name, expected_kind, expected_method in (
+                ("timexer_models", "timexer_forecaster", "timexer_forecast"),
+                ("tsmixer_models", "tsmixer_forecaster", "tsmixer_forecast")):
+            forecast_root = self.userdata / directory_name
+            if not forecast_root.is_dir() or forecast_root.is_symlink() or (hasattr(forecast_root, "is_junction") and forecast_root.is_junction()):
+                continue
+            for directory in forecast_root.iterdir():
+                try:
+                    if not directory.is_dir() or directory.is_symlink() or directory.name.startswith("."):
+                        continue
+                    model_path(self.userdata, directory.name)
+                    metadata = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
+                    summary = _describe(self.userdata, directory.name, directory)
+                    result.append({**summary, "model_id": directory.name, "model_kind": expected_kind,
+                                   "method": expected_method, "method_label": _METHOD_LABELS[expected_method],
+                                   "formal_ready": False, "research_only": True, "loadable": True,
+                                   "scope": "offline_training_live_future_forecast_only",
+                                   "forecast": {"history_length": metadata["history_length"],
+                                                "prediction_length": metadata["prediction_length"],
+                                                "sample_rate_hz": metadata["sample_rate_hz"],
+                                                "evaluation": metadata["evaluation"]}})
                 except (ValueError, OSError, TypeError, KeyError):
                     continue
         for directory, prefix, kind in (("models", "M", "full"), ("pilot_models", "P", "pilot")):
@@ -561,6 +965,67 @@ class AnalysisController:
         checked = model_path(self.userdata, model_id)
         # Explicit registry branch: a spectral directory never enters a legacy validator.
         spectral_path = checked
+        if model_id.startswith(("X", "T")):
+            from .model_history import _describe
+            from .spectral_model import file_digest, torch_module
+            summary = _describe(self.userdata, model_id, checked)
+            metadata_path = checked / "metadata.json"
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            expected_kind = "tsmixer_forecaster" if model_id.startswith("T") else "timexer_forecaster"
+            if summary.get("model_kind") != expected_kind:
+                raise ValueError("时序预测模型类型无效")
+            if expected_kind == "tsmixer_forecaster":
+                _repair_tsmixer_point_coverage(metadata)
+            torch = torch_module()
+            if expected_kind == "tsmixer_forecaster":
+                from .tsmixer_model import build_network
+            else:
+                from .timexer_model import build_network
+            model = build_network(metadata["architecture"]).float().cpu()
+            weights_path = checked / "weights.pt"
+            if file_digest(weights_path) != metadata.get("weights_sha256"):
+                raise ValueError("时序预测模型权重哈希不匹配")
+            state = torch.load(weights_path, map_location="cpu", weights_only=True)
+            model.load_state_dict(state, strict=True)
+            model.eval()
+            with self.lock:
+                if self.busy:
+                    raise ValueError("模型处理正在运行，请等待完成")
+                self.spectral_runtime.unload()
+                self.bundle = None
+                self.forecast_model, self.forecast_metadata = model, metadata
+                self._forecast_has_point_head = bool(metadata.get("architecture", {}).get("position_head"))
+                if self._forecast_has_point_head:
+                    self._forecast_predictor = lambda batch: tuple(
+                        output.detach().cpu().numpy() for output in model(torch.from_numpy(batch)))
+                else:
+                    self._forecast_predictor = lambda batch: model(torch.from_numpy(batch)).detach().cpu().numpy()
+                self.forecast_epoch = self.forecast_force_epoch = None
+                self.forecast_seen.clear()
+                self.forecast_reference = self.forecast_reference_request = None
+                self.forecast_reference_spectra = self.forecast_reference_forces = []
+                self._forecast_force_frames = []
+                self._forecast_history_frames = []
+                self._forecast_pending_comparisons = []
+                self._forecast_comparison = None
+                self.inference_active, self._inference_stopped = True, False
+                self._inference_generation += 1
+                self.forecast_generation += 1
+                self.forecast_frames = []
+                self.forecast_prediction = {"schema": "timexer_forecast_prediction_v1", "status": "等待无载参考",
+                    "valid": False, "formal_ready": False, "comparison_ready": False,
+                    "recognition_has_head": self._forecast_has_point_head,
+                    "model_id": model_id, "model_sha256": metadata["model_sha256"],
+                    "history_length": metadata["history_length"], "prediction_length": metadata["prediction_length"],
+                    "sample_rate_hz": metadata["sample_rate_hz"], "reason": "请明确确认无接触并建立本次光谱与六轴参考"}
+                self.model_id, self.error = model_id, None
+                self._reset_truth_zero()
+                return {"model_id": model_id, "model_kind": expected_kind, "method": metadata["method"],
+                    "method_label": _METHOD_LABELS[metadata["method"]], "research_only": True,
+                    "model_sha256": metadata["model_sha256"],
+                    "formal_ready": False, "inference_active": True,
+                    "forecast": {"history_length": metadata["history_length"], "prediction_length": metadata["prediction_length"],
+                                 "sample_rate_hz": metadata["sample_rate_hz"]}}
         if model_id.startswith("S"):
             root = self.userdata / "spectral_models"
             if root.is_symlink() or hasattr(root, "is_junction") and root.is_junction() or root.resolve().parent != self.userdata.resolve():
@@ -575,6 +1040,11 @@ class AnalysisController:
                     raise ValueError("模型处理正在运行，请等待完成")
                 self.spectral_runtime.apply(bundle, model)
                 self.model_id, self.bundle, self.error = model_id, bundle, None
+                self.forecast_model = None
+                self.forecast_metadata = None
+                self.forecast_reference = self.forecast_reference_request = None
+                self.forecast_frames = []
+                self._forecast_force_frames = []
                 self.inference_active, self._inference_stopped = True, False
                 self._inference_generation += 1
                 self._reset_truth_zero()
@@ -656,14 +1126,16 @@ class AnalysisController:
         if options is not None and not isinstance(options, dict):
             raise ValueError("训练与分析参数必须为对象")
         options = deepcopy(options or {})
+        method = options.get("method", "linear")
         if kind == "train" and not isinstance(options.get("method", "linear"), str):
             raise ValueError("训练方法必须为有效的方法名称")
-        if kind == "train" and options.get("method") not in {"spectral_gru", "drift_gru"} and (
+        if kind == "train" and options.get("method") not in {"spectral_gru", "drift_gru", "timexer_forecast", "tsmixer_forecast"} and (
                 "training_mode" in options or "base_model_id" in options):
             raise ValueError("继承权重微调仅支持 MLP＋GRU 模型")
         if options.get("allow_synthetic") or options.get("allow_synthetic_diagnostics") or options.get("formal_ready") or options.get("drift_ranges_confirmed"):
             raise ValueError("不能通过界面参数替代真实算法比较、漂移证据或正式训练门")
-        if kind == "train" and options.get("method") in {"spectral_gru", "drift_gru"}:
+        is_spectral_input = method in {"spectral_gru", "drift_gru", "timexer_forecast", "tsmixer_forecast"}
+        if kind == "train" and is_spectral_input:
             from .spectral_training import SpectralTrainingManager
             with self.lock:
                 if self.busy:
@@ -915,8 +1387,41 @@ class AnalysisController:
                        not tracker.get("display_stale") and not tracker.get("reference_pending") and
                        all(row.get("valid") and not row.get("stale") and type(row.get("drift_nm")) in (int, float) and math.isfinite(row["drift_nm"]) for row in by_id.values()))
         spectral_state = None
+        timexer_state = None
         with self.lock:
-            if self.is_spectral():
+            if self.is_timexer():
+                metadata = self.forecast_metadata
+                reference = self.forecast_reference
+                prediction = deepcopy(self.forecast_prediction)
+                comparison = self._forecast_comparison
+                if (prediction.get("valid") is True and comparison is not None
+                        and comparison.get("source_end_monotonic_ns") == prediction.get("source_end_monotonic_ns")
+                        and type(comparison.get("comparison_force_stamp_ns")) is int
+                        and 0 <= time.perf_counter_ns() - comparison["comparison_force_stamp_ns"] <= 250_000_000):
+                    prediction.update(deepcopy(comparison), comparison_ready=True)
+                else:
+                    prediction["comparison_ready"] = False
+                stamp = prediction.get("source_end_monotonic_ns")
+                age = (time.perf_counter_ns() - stamp) / 1e6 if type(stamp) is int else None
+                if age is not None and (age < 0 or age > 1000):
+                    prediction.update(valid=False, status="预测已过期", forecast_wrench=None,
+                                      reason="预测窗口已过期，等待新的连续历史窗口")
+                timexer_state = {"busy": self.busy, "error": self.error, "job_id": self.job_id,
+                    "report_id": self.report_id, "model_id": self.model_id, "model_kind": metadata["model_kind"],
+                    "method": metadata["method"], "formal_ready": False, "research_only": True,
+                    "model_sha256": metadata["model_sha256"], "inference_active": self.inference_active,
+                    "training": deepcopy(self.training), "job_progress": deepcopy(self.job_progress),
+                    "forecast": {"history_length": metadata["history_length"], "prediction_length": metadata["prediction_length"],
+                                 "sample_rate_hz": metadata["sample_rate_hz"], "recognition_has_head": self._forecast_has_point_head},
+                    "forecast_force_history": ([{**row, "values": [value - offset for value, offset in zip(row["values"], reference["force_zero"])]}
+                                                 for row in self._forecast_history_frames[-512:]] if isinstance(reference, dict) else []),
+                    "forecast_force_zero": deepcopy(reference.get("force_zero")) if isinstance(reference, dict) else None,
+                    "model_definition": deepcopy(metadata.get("acquisition_provenance", {}).get("physical_definition")),
+                    "test_reference": {"ready": self.forecast_reference is not None,
+                        "pending": self.forecast_reference_request is not None,
+                        "reason": "无载光谱与六轴参考已就绪" if self.forecast_reference else prediction.get("reason", "请明确确认无接触并建立参考")},
+                    "prediction": prediction}
+            elif self.is_spectral():
                 spectral_state = self._spectral_snapshot(force, experiment, source_kind)
                 spectral_generation = self._inference_generation
             else:
@@ -938,6 +1443,8 @@ class AnalysisController:
                     "model_definition": deepcopy((bundle or {}).get("acquisition_provenance", {}).get("physical_definition")),
                     "report": {key: deepcopy(self.report[key]) for key in ("kind", "formal_ready", "quality_summary", "model_id", "pilot_model_id", "summary", "scope") if self.report and key in self.report},
                         "truth_zero": zero, "test_reference": test_reference}
+        if timexer_state is not None:
+            return clean(timexer_state)
         if spectral_state is not None:
             # A published bundle and nested training values are replaced, never
             # edited in place. Copy/normalise the large reporting payload only

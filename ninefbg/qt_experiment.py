@@ -26,12 +26,14 @@ from .capture_setup import SETUP_POLICY, setup_allows_trial
 POINT_IDS = tuple(f"P{i:02d}" for i in range(1, 26))
 NO_CONTACT = "NO_CONTACT"
 COORDINATE_SCHEMA = "bottom_left_xy_v1"
-SEQUENCE_METHODS = {"spectral_gru", "drift_gru"}
+SEQUENCE_METHODS = {"spectral_gru", "drift_gru", "timexer_forecast", "tsmixer_forecast"}
 WRENCH_PROTOCOLS = {"timed_wrench_v1", "force_target_wrench_v1"}
+SPECTRUM_NO_CONTACT_PROTOCOL = "no_contact_spectrum_v1"
 ACTIVE_PHASES = {"waiting_training", "waiting_contact", "preload", "no_contact",
                  "loading", "release", "hold", "removed", "recovery", "saving"}
 ACTIVE_STEPS = ACTIVE_PHASES | {"unloading", "checking", "zeroing"}
 METHOD_LABELS = {"spectral_gru": "全谱 MLP＋GRU（六维力）", "drift_gru": "寻峰漂移 MLP＋GRU（六维力）",
+                 "timexer_forecast": "TimeXer（六轴力预测实验）", "tsmixer_forecast": "TSMixer（六轴力预测实验）",
                  "linear": "加权最小二乘", "mlp": "小型 MLP"}
 PHASE_LABELS = {"waiting_training": "等待训练暂停确认", "waiting_contact": "连续记录 · 等待接触",
                 "preload": "连续记录 · 2 秒无载基线", "no_contact": "连续记录 · 无接触",
@@ -110,23 +112,26 @@ def training_status(session, method):
         return False, "没有合格采集数据"
     if method not in SEQUENCE_METHODS and no_contact and accepted <= no_contact:
         return False, "无接触标签须使用时序模型"
-    if method == "spectral_gru" and (session.get("spectral_available") is False
+    if method in {"spectral_gru", "tsmixer_forecast"} and (session.get("spectral_available") is False
             or session.get("capture_mode", settings.get("capture_mode")) == "peak_drift"):
         return False, session.get("spectral_unavailable_reason") or "九路漂移会话不含 512 点原谱"
     if method == "drift_gru" and session.get("drift_available") is False:
         return False, session.get("drift_unavailable_reason") or session.get("drift_error") or "缺少可信九路峰心或 2 秒基线"
-    if method not in SEQUENCE_METHODS and settings.get("acquisition_protocol", session.get("acquisition_protocol")) in WRENCH_PROTOCOLS:
+    protocol = settings.get("acquisition_protocol", session.get("acquisition_protocol"))
+    if protocol == SPECTRUM_NO_CONTACT_PROTOCOL and method not in SEQUENCE_METHODS:
+        return False, "仅光谱无接触数据须使用全谱时序模型；不包含六轴力输出"
+    if method not in SEQUENCE_METHODS and protocol in WRENCH_PROTOCOLS:
         return False, "六维协议须使用全谱或寻峰漂移时序模型"
     return True, "可训练"
 
 
-def capture_gates(state, pending_point, busy=False):
+def capture_gates(state, pending_point, busy=False, protocol_override=None):
     experiment = state.get("experiment") or {}
     analysis = state.get("analysis") or {}
     guided = experiment.get("guided") or {}
     settings = experiment.get("settings") or {}
     phase = experiment.get("phase", "idle")
-    protocol = settings.get("acquisition_protocol", settings.get("protocol", guided.get("protocol")))
+    protocol = protocol_override or settings.get("acquisition_protocol", settings.get("protocol", guided.get("protocol")))
     running = experiment.get("running") is True
     active = running and bool(experiment.get("trial_id") or phase in ACTIVE_PHASES or guided.get("step") in ACTIVE_STEPS)
     baseline = experiment.get("baseline") or {}
@@ -134,17 +139,23 @@ def capture_gates(state, pending_point, busy=False):
     training = analysis.get("training") or {}
     train_busy = training.get("busy") is True or training.get("status") in {"running", "pause_requested", "paused", "cancelling"}
     same = pending_point == experiment.get("point_id")
-    selected = bool(experiment.get("point_id")) and (experiment.get("point_id") != NO_CONTACT or protocol == "force_target_wrench_v1")
-    setup_ready = setup_allows_trial(settings, requires_force_direction=protocol not in WRENCH_PROTOCOLS)
+    needs_force = protocol != SPECTRUM_NO_CONTACT_PROTOCOL
+    selected = bool(experiment.get("point_id")) and (experiment.get("point_id") != NO_CONTACT or protocol in {"force_target_wrench_v1", SPECTRUM_NO_CONTACT_PROTOCOL})
+    setup_ready = setup_allows_trial(settings, requires_force_direction=protocol not in WRENCH_PROTOCOLS and needs_force)
     return {
         "start": not busy and not running and state.get("running") is True and state.get("mode") == "hardware"
-                 and state.get("force_connected") is True and (not analysis.get("busy") and not train_busy or train_busy and training.get("method") in SEQUENCE_METHODS),
+                 and (not needs_force or state.get("force_connected") is True) and (not analysis.get("busy") and not train_busy or train_busy and training.get("method") in SEQUENCE_METHODS),
         "stop": not busy and running,
         "point": not busy and not active,
-        "point_confirm": not busy and running and guided.get("enabled") is True and not active and (pending_point != NO_CONTACT or protocol == "force_target_wrench_v1"),
+        "point_confirm": not busy and running and guided.get("enabled") is True and not active and (pending_point != NO_CONTACT or protocol in {"force_target_wrench_v1", SPECTRUM_NO_CONTACT_PROTOCOL}),
         "baseline": not busy and running and guided.get("enabled") is True and not active and same and selected and guided.get("step") in {"needs_baseline", "retry", "round_complete"},
-        "trial_start": not busy and running and guided.get("enabled") is True and not active and same and selected and baseline_ready and setup_ready and (guided.get("step") == "ready" or protocol == "force_target_wrench_v1" and guided.get("step") in {"round_complete", "retry"}),
-        "trial_finish": not busy and running and guided.get("enabled") is True and bool(experiment.get("trial_id")) and protocol == "force_target_wrench_v1" and guided.get("can_finish") is True and (phase == "no_contact" and guided.get("step") == "no_contact" if experiment.get("point_id") == NO_CONTACT else phase == "release" and guided.get("step") == "release"),
+        "trial_start": not busy and running and guided.get("enabled") is True and not active and same and selected and baseline_ready and setup_ready and (guided.get("step") == "ready" or protocol in {"force_target_wrench_v1", SPECTRUM_NO_CONTACT_PROTOCOL} and guided.get("step") in {"round_complete", "retry"}),
+        "trial_finish": (not busy and running and guided.get("enabled") is True
+                         and bool(experiment.get("trial_id")) and guided.get("can_finish") is True
+                         and ((protocol == "force_target_wrench_v1" and phase == "release"
+                               and experiment.get("point_id") != NO_CONTACT)
+                              or (protocol in {"force_target_wrench_v1", SPECTRUM_NO_CONTACT_PROTOCOL}
+                                  and phase == "no_contact" and experiment.get("point_id") == NO_CONTACT))),
         "trial_abort": not busy and active,
     }
 
@@ -227,7 +238,13 @@ class PointGrid(QWidget):
                 background = "#127c4a" if pid == recognized else "#edf3ff" if pid == selected else ""
                 color = "white" if pid == recognized else "#3167e3"
                 border = "2px solid #3167e3" if pid == selected else "1px solid #d9e2ef"
+                if pid == selected and pid == recognized:
+                    border = "3px double #3167e3"
                 style = f"QPushButton {{border: {border}; border-radius: 8px;" + (f"background:{background}; color:{color};" if background else "") + "}"
+                if pid == recognized:
+                    reason += "；模型识别点位"
+                if pid == selected:
+                    reason += "；操作员选择的待按压目标"
             button.setToolTip(reason)
             if button.styleSheet() != style:
                 button.setStyleSheet(style)
@@ -347,7 +364,7 @@ class ExperimentWorkspace(QWidget):
         self.finger_id.setMaxLength(256)
         self.finger_id.setPlaceholderText("输入实际样件标识")
         self.capture_mode = self._combo([("原始全谱（512 点）", "full_spectrum"), ("寻峰漂移（FBG1～FBG9）", "peak_drift")])
-        self.protocol = self._combo([("合力目标＋手动结束", "force_target_wrench_v1"), ("原有法向引导采集", "guided_round_v1")])
+        self.protocol = self._combo([("合力目标＋手动结束", "force_target_wrench_v1"), ("仅光谱无接触（不使用 PX6D）", SPECTRUM_NO_CONTACT_PROTOCOL), ("原有法向引导采集", "guided_round_v1")])
         self.target_force = self._spin(4, .01, 100)
         self.max_force = self._spin(5, .01, 100)
         self.target_force.setToolTip("目标必须低于合力上限；达到目标后卸载，通过本轮数据检查后才能结束。")
@@ -482,6 +499,25 @@ class ExperimentWorkspace(QWidget):
         self.training_mode = self._combo([("从头训练", "scratch"), ("继承模型继续训练", "finetune")])
         self.base_model = QComboBox()
         self.base_model.addItem("请选择同输入基础模型", "")
+        self.forecast_parameters = QWidget()
+        forecast_form = QFormLayout(self.forecast_parameters)
+        self.forecast_widgets = {}
+        for key, label, default, low, high in (("context_length", "历史输入窗口 / 帧", 64, 16, 512),
+                                                ("prediction_length", "未来预测步长 / 帧", 8, 1, 128),
+                                                ("position_loss_weight", "点位识别损失权重", 1., .000001, 100.)):
+            integer = key in {"context_length", "prediction_length"}
+            widget = self._spin(default, low, high, integer, 6 if key == "position_loss_weight" else 0)
+            self.forecast_widgets[key] = widget
+            forecast_form.addRow(label, widget)
+        self.mixer_parameters = QWidget()
+        mixer_form = QFormLayout(self.mixer_parameters)
+        self.mixer_widgets = {}
+        for key, label, default, low, high in (("mixer_dim", "混合层宽度", 64, 16, 512),
+                                ("mixer_layers", "混合层数", 2, 1, 8),
+                                ("dropout", "Dropout", .1, 0., .999)):
+            widget = self._spin(default, low, high, key != "dropout", 3 if key == "dropout" else 0)
+            self.mixer_widgets[key] = widget
+            mixer_form.addRow(label, widget)
         self.training_method.currentIndexChanged.connect(self._training_method_changed)
         self.training_mode.currentIndexChanged.connect(self._training_mode_changed)
         self.base_model.currentIndexChanged.connect(self._refresh_controls)
@@ -489,6 +525,8 @@ class ExperimentWorkspace(QWidget):
         form.addRow("训练方式", self.training_mode)
         form.addRow("同输入基础模型（仅作训练起点）", self.base_model)
         box.addLayout(form)
+        box.addWidget(self.forecast_parameters)
+        box.addWidget(self.mixer_parameters)
         self.method_note = self._label()
         box.addWidget(self.method_note)
         self.training_parameters = QWidget()
@@ -565,9 +603,12 @@ class ExperimentWorkspace(QWidget):
         layout.addWidget(preparation)
         columns = QHBoxLayout()
         target = QGroupBox("2 · 选择实际按压目标并观察识别")
+        self.target_group = target
         box = QVBoxLayout(target)
         self.validation_axes = self._label("待载入模型核对点阵定义；编号排列不声明历史空间方向。")
         box.addWidget(self.validation_axes)
+        self.target_point_status = self._label("待按压点位：未选择")
+        box.addWidget(self.target_point_status)
         self.validation_grid = PointGrid(self._select_target)
         box.addWidget(self.validation_grid)
         self.prediction_status = self._label("尚无有效推理；目标不输入模型。")
@@ -616,6 +657,9 @@ class ExperimentWorkspace(QWidget):
         box.addStretch()
         columns.addWidget(judgment, 1)
         layout.addLayout(columns)
+        self.forecast_chart_host = QWidget()
+        self.forecast_chart_host.setVisible(False)
+        layout.addWidget(self.forecast_chart_host)
         layout.addStretch()
 
     def _build_model_management(self, layout):
@@ -667,6 +711,12 @@ class ExperimentWorkspace(QWidget):
         for key, widget in self.parameter_widgets.items():
             if finite(analysis.get(key)):
                 widget.setValue(analysis[key])
+        for key, widget in self.forecast_widgets.items():
+            if finite(analysis.get(key)):
+                widget.setValue(analysis[key])
+        for key, widget in self.mixer_widgets.items():
+            if finite(analysis.get(key)):
+                widget.setValue(analysis[key])
         self.adapt_legacy.setChecked(analysis.get("adapt_legacy_unloaded") is True)
         self._rendering = False
         self._refresh_controls()
@@ -685,6 +735,10 @@ class ExperimentWorkspace(QWidget):
             widget.valueChanged.connect(lambda value, k=key: self._queue_preference("experiment", k, value))
         self.training_method.currentIndexChanged.connect(lambda _index: self._queue_training_method_preference())
         for key, widget in self.parameter_widgets.items():
+            widget.valueChanged.connect(lambda value, k=key: self._queue_preference("analysis", k, value))
+        for key, widget in self.forecast_widgets.items():
+            widget.valueChanged.connect(lambda value, k=key: self._queue_preference("analysis", k, value))
+        for key, widget in self.mixer_widgets.items():
             widget.valueChanged.connect(lambda value, k=key: self._queue_preference("analysis", k, value))
         self.adapt_legacy.toggled.connect(lambda value: self._queue_preference("analysis", "adapt_legacy_unloaded", value))
 
@@ -898,7 +952,7 @@ class ExperimentWorkspace(QWidget):
             return self._error("六维时序采集要求实际 25 Hz 光谱请求；请停止连接后明确修改采样设置并重新连接。")
         if wrench and self.target_force.value() >= self.max_force.value():
             return self._error("合力目标必须低于合力上限；目标与上限相同会使达标后的轻微超调判为超限。请明确设置不同数值。")
-        if not capture_gates(self.state, self.pending_point, self._busy() or self._stale())["start"]:
+        if not capture_gates(self.state, self.pending_point, self._busy() or self._stale(), protocol_override=self.protocol.currentData())["start"]:
             return self._error("当前不能建立会话；请连接真实光谱与六轴设备并等待新鲜状态。")
         payload = {"finger_id": finger, "batch": "A", "force_sign": self.force_sign.currentData(),
                    "setup_policy": SETUP_POLICY,
@@ -908,6 +962,8 @@ class ExperimentWorkspace(QWidget):
                    "input_kind": "delta_lambda_9" if mode == "peak_drift" else "delta_S"}
         if wrench:
             payload.update(max_force_norm_N=self.max_force.value(), target_force_norm_N=self.target_force.value())
+        if protocol == SPECTRUM_NO_CONTACT_PROTOCOL:
+            self.pending_point = NO_CONTACT
         self._send("experiment/start", payload)
 
     def _select_capture_point(self, point):
@@ -985,6 +1041,14 @@ class ExperimentWorkspace(QWidget):
         if type(no_contact_count) is not int or no_contact_count < 0:
             no_contact_count = 0
         self.no_contact_button.setText(f"无接触 · 已采集 {no_contact_count} 轮")
+        active_faults = guided.get("quality_faults") or []
+        if experiment.get("point_id") == NO_CONTACT and guided.get("capture_note"):
+            self.preload_status.setText(guided["capture_note"])
+            self.preload_status.setStyleSheet("color:#8a5a12;" if not active_faults else "color:#b83b32;")
+        if active_faults and experiment.get("point_id") == NO_CONTACT:
+            text = "连续记录仍在继续；当前无载范围异常，本轮原始数据将保留但不能作为合格无接触样本。" + "；".join(active_faults)
+            self.guidance.setText(text)
+            self.guidance.setStyleSheet("font-size:11pt; font-weight:500; padding:6px; color:#b83b32;")
         confirmed = experiment.get("point_id")
         display = lambda p: "无接触" if p == NO_CONTACT else p or "尚未确认"
         self.point_status.setText(f"预选：{display(self.pending_point)}；已确认：{display(confirmed)}")
@@ -994,6 +1058,8 @@ class ExperimentWorkspace(QWidget):
         self.preload_status.setText((f"连续有效无载 {fmt(preload.get('valid_continuous_ms'), 0)} / {fmt(preload.get('target_ms'), 0)} ms；等待 {fmt(preload.get('elapsed_ms'), 0)} ms；重置 {preload.get('reset_count', '—')} 次\n" + str(preload.get("last_block_reason") or "等待服务端诊断") + ("\n预采样超时，本轮失败不计数；须重新明确确认无载并标定。" if preload.get("timed_out") else "")) if preload else str(guided.get("finish_block_reason") or ""))
         if experiment.get("trial_id") and experiment.get("phase") == "release" and settings.get("acquisition_protocol") == "force_target_wrench_v1":
             self.preload_status.setText(self._finish_control_reason())
+        elif guided.get("capture_note") and experiment.get("point_id") == NO_CONTACT:
+            self.preload_status.setText(str(guided["capture_note"]) + ("；" + str(self.preload_status.text()) if self.preload_status.text() else ""))
         baseline = experiment.get("baseline") or {}
         ready = baseline.get("ready") is True or baseline.get("status") == "ready"
         self.baseline_status.setText(("本轮无载参考已就绪" if ready else "正在采集并核验无载参考" if baseline.get("status") == "collecting" else "本轮无载参考尚未就绪") + (" · " + baseline["reason"] if baseline.get("reason") else ""))
@@ -1172,7 +1238,11 @@ class ExperimentWorkspace(QWidget):
         if experiment.get("running") and ((experiment.get("settings") or {}).get("acquisition_protocol") not in WRENCH_PROTOCOLS or experiment.get("trial_id")):
             return self._error("时序训练只能在六维采集试次间隙启动；请等待本轮保存。")
         payload = {"session_ids": sorted(self.selected_sessions), "method": method}
-        if method in SEQUENCE_METHODS:
+        if method in {"timexer_forecast", "tsmixer_forecast"}:
+            payload.update({key: widget.value() for key, widget in self.forecast_widgets.items()})
+            if method == "tsmixer_forecast":
+                payload.update({key: widget.value() for key, widget in self.mixer_widgets.items()})
+        elif method in SEQUENCE_METHODS:
             parameters = {key: widget.value() for key, widget in self.parameter_widgets.items()}
             if parameters["position_loss_weight"] + parameters["wrench_loss_weight"] <= 0:
                 return self._error("位置与六维力损失权重至少有一项须大于零。")
@@ -1222,6 +1292,11 @@ class ExperimentWorkspace(QWidget):
         lines = []
         labels = {"samples": "样本数", "n": "样本数", "window_count": "窗口数", "position_count": "位置样本数", "classification_accuracy": "位置正确率", "position_accuracy": "位置正确率", "force_mae_N": "力平均绝对误差 / N", "force_rmse_N": "力均方根误差 / N", "wrench_mae": "六轴平均绝对误差", "wrench_rmse": "六轴均方根误差", "contact_accuracy": "接触分类正确率", "joint_accuracy": "位置与力联合正确率", "count": "样本数", "accuracy": "正确率", "contact_count": "接触样本数", "no_contact_count": "无接触样本数", "contact_recall": "接触召回率", "no_contact_false_positive_rate": "无接触误报率", "no_contact_retention_rate": "无接触保持率", "brier_score": "概率误差评分", "true_positive": "接触正确次数", "false_positive": "无接触误报次数", "true_negative": "无接触正确次数", "false_negative": "接触漏报次数"}
         def metrics_text(metrics):
+            if "mae_by_axis" in metrics:
+                axes = ", ".join(f"{axis}={fmt(mae, 4)} MAE/{unit}, {fmt(rmse, 4)} RMSE/{unit}"
+                                  for axis, unit, mae, rmse in zip(AXES, UNITS,
+                                      metrics.get("mae_by_axis", []), metrics.get("rmse_by_axis", [])))
+                return f"预测窗口={metrics.get('window_count', '—')}，步长={metrics.get('horizon', '—')} 帧；" + axes
             parts = [labels[k] + "=" + fmt(v, 4) for k, v in metrics.items() if k in labels and finite(v)]
             wrench = metrics.get("wrench") or {}
             for field, title in [("mae", "平均绝对误差"), ("rmse", "均方根误差")]:
@@ -1368,7 +1443,7 @@ class ExperimentWorkspace(QWidget):
         model = next((m for m in self.models if m.get("model_id") == mid), None)
         if not model or model.get("loadable") is False:
             return self._error("请明确选择当前可载入的真实保存模型。")
-        spectral = model.get("model_kind") == "spectral_gru" or self._model_method(model) in SEQUENCE_METHODS
+        spectral = model.get("model_kind") in {"spectral_gru", "timexer_forecaster"} or self._model_method(model) in SEQUENCE_METHODS
         if spectral and not self.test_unloaded.isChecked():
             return self._error("切换六维时序模型前，请先移开接触棒并明确确认无接触。")
         payload = {"model_id": mid}
@@ -1393,6 +1468,10 @@ class ExperimentWorkspace(QWidget):
         analysis = self.state.get("analysis") or {}
         return analysis.get("model_kind") == "spectral_gru" or (analysis.get("prediction") or {}).get("schema") == "spectral_prediction_v1"
 
+    def _forecast_model(self):
+        analysis = self.state.get("analysis") or {}
+        return analysis.get("model_kind") in {"timexer_forecaster", "tsmixer_forecaster"} or (analysis.get("prediction") or {}).get("schema") == "timexer_forecast_prediction_v1"
+
     def _prediction_ready(self):
         analysis = self.state.get("analysis") or {}
         reference = analysis.get("test_reference") or {}
@@ -1406,6 +1485,7 @@ class ExperimentWorkspace(QWidget):
         if self.frozen_sample or self._busy():
             return
         self.target_point = point
+        self.target_point_status.setText("待按压点位（操作员选择，非模型识别）：" + point)
         self.position_correct.setChecked(False)
         self.force_correct.setChecked(False)
         self._render_inference()
@@ -1478,8 +1558,73 @@ class ExperimentWorkspace(QWidget):
         analysis = self.state.get("analysis") or {}
         validation = self.state.get("validation") or {}
         prediction = analysis.get("prediction") or {}
-        reference = analysis.get("test_reference") or {}
-        active = analysis.get("inference_active") is True
+        self.recognized_point = None
+        forecast_model = self._forecast_model()
+        self.target_point_status.setText("待按压点位（操作员选择，非模型识别）：" + str(self.target_point or "未选择"))
+        method_label = METHOD_LABELS.get(analysis.get("method"), "时序模型")
+        self.target_group.setTitle("按压目标与" + method_label + "点位识别" if forecast_model else "2 · 选择实际按压目标并观察识别")
+        if forecast_model:
+            reference = analysis.get("test_reference") or {}
+            is_active = analysis.get("inference_active") is True
+            self.inference_status.setText("当前模型：" + str(analysis.get("model_id")) + "；实时未来预测" + ("已启用" if is_active else "已结束，请重新载入继续") + "\n无载光谱与六轴参考：" + ("已就绪" if reference.get("ready") else "正在采集" if reference.get("pending") else "未就绪") + "\n" + str(reference.get("reason") or ""))
+            self.model_definition.setText("输入：连续真实 512 点全谱 + 同步 PX6D 六轴力；识别当前历史窗对应点位，另预测未来六轴力。识别不使用操作员目标；未来力预测不代表当前测量。")
+            forecast_settings = analysis.get("forecast") or {}
+            horizon = forecast_settings.get("prediction_length")
+            rate = forecast_settings.get("sample_rate_hz")
+            horizon_s = prediction.get("forecast_horizon_s")
+            if not finite(horizon_s) and finite(horizon) and finite(rate) and rate > 0:
+                horizon_s = horizon / rate
+            definition = analysis.get("model_definition") or {}
+            grid_settings = {key: definition[key] for key in ("point_grid", "coordinate_definition") if key in definition}
+            recognized = prediction.get("recognized_point_id") if prediction.get("recognition_valid") else None
+            self.recognized_point = recognized
+            current, known = self.validation_grid.render(grid_settings, True, self.target_point,
+                                                          recognized, enabled=not self._busy() and not self._stale())
+            direction = ("原点左下 P01，+x 向右，+y 向指尖" if current else "历史点阵：按保存的点位排列" if known else
+                         "点阵方向未记录；仅显示编号，不声明物理方位")
+            self.validation_axes.setText("操作员目标是独立对照，不输入识别头 · " + direction)
+            candidate = prediction.get("point_candidate_id")
+            untrained_classes = prediction.get("recognition_untrained_classes") or []
+            if prediction.get("recognition_has_head") is False:
+                recognition_text = "点位识别：该旧版 TimeXer 模型不含识别头，请用新数据重新训练。"
+            elif prediction.get("recognition_valid"):
+                recognized_label = "无接触" if prediction.get("recognized_contact") is False else str(recognized)
+                recognition_text = f"模型识别：{recognized_label} · 置信度 {prediction.get('recognition_confidence', 0.):.0%}"
+            elif prediction.get("recognition_status") == "点位类别未参与训练" and candidate:
+                recognition_text = f"模型候选：{candidate} · 置信度 {prediction.get('recognition_confidence', 0.):.0%}；该类别未参与训练"
+            else:
+                recognition_text = "模型识别：" + str(prediction.get("recognition_status") or "预热中或置信度不足")
+            if untrained_classes:
+                recognition_text += "\n训练数据未覆盖：" + "、".join(untrained_classes[:8]) + ("…" if len(untrained_classes) > 8 else "")
+            self.prediction_status.setText(recognition_text + "\n未来 " + (f"{horizon} 帧 · {horizon_s:.2f} s" if finite(horizon_s) else "时间范围待核实") + "；" + str(prediction.get("status") or "预热中"))
+            self.prediction_reason.setText(str(prediction.get("reason") or ""))
+            forecast = prediction.get("forecast_wrench") or []
+            predicted = prediction.get("wrench_pred")
+            if not (isinstance(predicted, list) and len(predicted) == 6):
+                predicted = forecast[0] if forecast and isinstance(forecast[0], list) and len(forecast[0]) == 6 else None
+            truth = prediction.get("wrench_truth") if prediction.get("comparison_ready") is True else None
+            errors = prediction.get("wrench_error") if prediction.get("comparison_ready") is True else None
+            rows = [[f"{axis} / {unit}", fmt(predicted[index], 3) if isinstance(predicted, list) else "—",
+                     fmt(truth[index], 3) if isinstance(truth, list) else "—",
+                     fmt(errors[index], 3) if isinstance(errors, list) else "—"]
+                    for index, (axis, unit) in enumerate(zip(AXES[:3], UNITS[:3]))]
+            self.wrench_table.setRowCount(len(rows))
+            for row_index, row in enumerate(rows):
+                for column, value in enumerate(row):
+                    self.wrench_table.setItem(row_index, column, QTableWidgetItem(value))
+            aligned = prediction.get("comparison_ready") is True
+            self.prediction_status.setText(self.prediction_status.text() +
+                                           ("\n已到时 PX6D 对照已匹配；模型 − 对照为预测误差。" if aligned else
+                                            "\n等待未来第 1 个预测时刻的可信 PX6D 对照。"))
+            self.forecast_chart_host.setVisible(False)
+            self.wrench_table.setVisible(True)
+            self.frozen_status.setText(method_label + "未来预测仅作研究观察；表格只在预测时刻到达后显示 PX6D 对照。")
+            self.validation_stats.setText(method_label + "未来预测不提供当前力误差或正式精度验收。")
+            self.validation_report.setText("")
+            return
+        else:
+            reference = analysis.get("test_reference") or {}
+            active = analysis.get("inference_active") is True
         self.inference_status.setText("当前模型：" + str(analysis.get("model_id") or "尚未载入") + ("；推理已结束，须重新载入并建立参考" if analysis.get("model_id") and not active else "；推理已启用" if active else "") + "\n本次无接触参考：" + ("已就绪" if reference.get("ready") else "正在建立" if reference.get("pending") else "未就绪") + (" · " + str(reference["reason"]) if reference.get("reason") else ""))
         definition = analysis.get("model_definition") or {}
         trained = analysis.get("trained_point_ids") or []
@@ -1491,6 +1636,9 @@ class ExperimentWorkspace(QWidget):
             geometry = geometry or analysis["grid"].get("coordinate_definition")
         settings = {"point_grid": grid, "coordinate_definition": geometry} if grid or geometry else {}
         ready = self._prediction_ready()
+        forecast_model = self._forecast_model()
+        self.forecast_chart_host.setVisible(False)
+        self.wrench_table.setVisible(True)
         prediction_valid = prediction.get("valid") is True if self._spectral() else prediction.get("status") == "有效估计" and prediction.get("valid") is not False
         recognized = prediction.get("point_id") if ready and prediction_valid and prediction.get("point_id") in trained and (not self._spectral() or prediction.get("contact") is True) else None
         current, known = self.validation_grid.render(settings, bool(analysis.get("model_id")), self.target_point, recognized, enabled=not self._busy() and not bool(self.frozen_sample), trained=trained)
@@ -1546,8 +1694,9 @@ class ExperimentWorkspace(QWidget):
                                  capture_states=capture_point_states(self.state, busy or stale))
         self._render_capture_guidance()
         target_protocol = self.protocol.currentData() == "force_target_wrench_v1"
-        self.no_contact_button.setEnabled(gates["point"] and target_protocol)
-        self.trial_finish_button.setVisible(target_protocol)
+        spectrum_no_contact_protocol = self.protocol.currentData() == SPECTRUM_NO_CONTACT_PROTOCOL
+        self.no_contact_button.setEnabled(gates["point"] and target_protocol and not analysis.get("inference_active"))
+        self.trial_finish_button.setVisible(target_protocol or spectrum_no_contact_protocol)
         finish_reason = self._finish_control_reason()
         self.trial_finish_button.setToolTip(finish_reason)
         if target_protocol and experiment.get("trial_id") and experiment.get("phase") == "release":
@@ -1558,22 +1707,34 @@ class ExperimentWorkspace(QWidget):
         rate = self._actual_sample_rate()
         self.capture_note.setText(("仅保存九路峰心、漂移和标签；原谱用于实时寻峰，不保存。" if self.capture_mode.currentData() == "peak_drift" else "连续保存真实 512 点原谱与六轴参考。") + (f" 当前光谱请求：{fmt(rate, 1)} Hz；六维协议要求 25 Hz。先记录 2 秒无载基线，服务端提示后再按压。" if target_protocol else " 按所选法向方向记录，每轮重新确认无载并标定参考。") + ("\n状态已过期，操作停用；等待新鲜服务状态。" if stale else ""))
         method = self.training_method.currentData()
-        sequence, finetune = method in SEQUENCE_METHODS, self.training_mode.currentData() == "finetune"
+        sequence = method in SEQUENCE_METHODS
+        finetune = method in {"spectral_gru", "drift_gru"} and self.training_mode.currentData() == "finetune"
         analysis_busy = busy or self._training_busy()
         selected_valid = bool(self.selected_sessions) and all(training_status(next((r for r in self.sessions if r.get("session_id") == sid), None), method)[0] for sid in self.selected_sessions)
         self.training_start_button.setEnabled(not analysis_busy and not stale and (not running or sequence) and not self.show_deleted_sessions.isChecked() and selected_valid and (not finetune or bool(self._selected_base_model())))
         self.training_method.setEnabled(not analysis_busy)
-        self.training_mode.setEnabled(sequence and not analysis_busy and not stale)
-        self.base_model.setEnabled(sequence and finetune and not analysis_busy and not stale)
-        self.training_parameters.setVisible(sequence)
-        self.training_parameters.setEnabled(not analysis_busy)
-        self.cumulative.setVisible(sequence)
+        self.training_mode.setVisible(method in {"spectral_gru", "drift_gru"})
+        self.base_model.setVisible(method in {"spectral_gru", "drift_gru"})
+        self.training_mode.setEnabled(method in {"spectral_gru", "drift_gru"} and not analysis_busy and not stale)
+        self.base_model.setEnabled(method in {"spectral_gru", "drift_gru"} and finetune and not analysis_busy and not stale)
+        method = self.training_method.currentData()
+        self.training_parameters.setVisible(method in {"spectral_gru", "drift_gru"})
+        self.forecast_parameters.setVisible(method in {"timexer_forecast", "tsmixer_forecast"})
+        self.mixer_parameters.setVisible(method == "tsmixer_forecast")
+        self.training_parameters.setEnabled(method in {"spectral_gru", "drift_gru"} and not analysis_busy)
+        self.forecast_parameters.setEnabled(method in {"timexer_forecast", "tsmixer_forecast"} and not analysis_busy)
+        self.mixer_parameters.setEnabled(method == "tsmixer_forecast" and not analysis_busy)
+        self.cumulative.setVisible(method in SEQUENCE_METHODS)
         self.cumulative.setEnabled(not analysis_busy and not finetune and not self.show_deleted_sessions.isChecked())
-        self.adapt_legacy.setVisible(sequence)
-        self.adapt_legacy.setEnabled(not analysis_busy and not finetune and method != "drift_gru")
+        self.adapt_legacy.setVisible(method in {"spectral_gru", "drift_gru"})
+        self.adapt_legacy.setEnabled(not analysis_busy and not finetune and method == "spectral_gru")
         if method == "drift_gru":
             self.method_note.setText("9 路波长漂移 / pm → 16 帧因果窗口 → 位置与有符号六维力。固定 FBG 身份与真实 2 秒无载九峰基线；缺峰或时间间断不训练。")
-        elif sequence:
+        elif method == "timexer_forecast":
+            self.method_note.setText("历史真实全谱与同步六轴力 → TimeXer 预测未来六轴力。可设置历史窗口与预测步长；保存模型后可在结束采集会话时运行实时预测，结果仅供研究观察，不属于当前力测量或精度验收。")
+        elif method == "tsmixer_forecast":
+            self.method_note.setText("历史真实全谱与同步六轴力 → TSMixer 时间/变量混合预测未来六轴力。按完整连续试次训练；保存模型后可用于研究预测，不代表当前力测量或正式精度验收。")
+        elif method == "spectral_gru":
             self.method_note.setText("512 点真实原始全谱 → 16 帧因果窗口 → 位置与有符号六维力。须有可信无载 S0，来源不兼容时明确拒绝。")
         else:
             self.method_note.setText("合并兼容 A / B 的合格整轮，每个训练点至少 3 轮；C 批保留。六维协议不使用旧法向模型。")
@@ -1594,11 +1755,13 @@ class ExperimentWorkspace(QWidget):
         self.refresh_sessions_button.setEnabled("history/sessions" not in self._pending)
         self.open_session_button.setEnabled(not busy and self.session_table.rowCount() > 0)
         selected_model = next((m for m in self.models if m.get("model_id") == self.model_select.currentData()), None)
-        selected_spectral = bool(selected_model and (selected_model.get("model_kind") == "spectral_gru" or self._model_method(selected_model) in SEQUENCE_METHODS))
+        selected_forecaster = bool(selected_model and selected_model.get("model_kind") in {"timexer_forecaster", "tsmixer_forecaster"})
+        selected_spectral = bool(selected_model and (selected_model.get("model_kind") in {"spectral_gru", "timexer_forecaster", "tsmixer_forecaster"} or self._model_method(selected_model) in SEQUENCE_METHODS))
         gap = running and (experiment.get("settings") or {}).get("acquisition_protocol") in WRENCH_PROTOCOLS and not experiment.get("trial_id") and (experiment.get("guided") or {}).get("step") not in ACTIVE_STEPS
         pending = bool(self.frozen_sample or (self.state.get("validation") or {}).get("pending_sample"))
-        self.load_model_button.setEnabled(not analysis_busy and not stale and (not running or gap and selected_spectral) and not pending and bool(selected_model) and selected_model.get("loadable") is not False and (not selected_spectral or self.test_unloaded.isChecked()))
+        self.load_model_button.setEnabled(not analysis_busy and not stale and not (running and selected_forecaster) and (not running or gap and selected_spectral) and not pending and bool(selected_model) and selected_model.get("loadable") is not False and (not selected_spectral or self.test_unloaded.isChecked()))
         self.test_unloaded.setEnabled(not busy and not stale and self.state.get("running") is True and (not running or gap and selected_spectral))
+        forecast_model = self._forecast_model()
         self.reference_button.setEnabled(not busy and not stale and self.state.get("running") is True and not running and analysis.get("inference_active") is True and bool(analysis.get("model_id")) and self.test_unloaded.isChecked())
         self.inference_stop_button.setEnabled(not busy and not stale and not running and not pending and analysis.get("inference_active") is True and bool(analysis.get("model_id")))
         self.refresh_models_button.setEnabled("analysis/models" not in self._pending)
@@ -1614,29 +1777,30 @@ class ExperimentWorkspace(QWidget):
         self.show_deleted_models.setEnabled(not busy)
         self.model_table.setEnabled(not models_blocked)
         spectral = self._spectral()
-        self.validation_mode.setVisible(spectral)
-        self.validation_mode.setEnabled(not busy and not pending)
+        forecast_model = self._forecast_model()
+        self.validation_mode.setVisible(spectral and not forecast_model)
+        self.validation_mode.setEnabled(not busy and not pending and not forecast_model)
         for entry in self.tolerances:
             entry.setEnabled(spectral and not busy and not pending)
         self.force_correct.setText("六维力正确：六轴均在各自容差内" if spectral else "力正确：绝对差值 ≤ 0.3 N")
         judge_mode = not spectral or self.validation_mode.currentData() == "judge"
-        self.freeze_button.setEnabled(not busy and not stale and not running and not pending and bool(self.target_point) and judge_mode and self._live_comparison_ready())
+        self.freeze_button.setEnabled(not forecast_model and not busy and not stale and not running and not pending and bool(self.target_point) and judge_mode and self._live_comparison_ready())
         sample = self.frozen_sample or {}
         can_judge = not busy and not running and bool(sample) and sample.get("valid") is True and sample.get("model_id") == analysis.get("model_id") and bool(sample.get("target_point_id") or sample.get("actual_point_id"))
         can_position = can_judge and sample.get("inference_valid") is not False and (sample.get("prediction") or {}).get("point_id") == self.target_point
         can_force = can_judge and self._force_judgment_allowed(sample)
-        self.position_correct.setEnabled(can_position)
-        self.force_correct.setEnabled(can_force)
+        self.position_correct.setEnabled(can_position and not forecast_model)
+        self.force_correct.setEnabled(can_force and not forecast_model)
         if not can_position:
             self.position_correct.setChecked(False)
         if not can_force:
             self.force_correct.setChecked(False)
-        self.save_judgment_button.setEnabled(can_judge)
+        self.save_judgment_button.setEnabled(can_judge and not forecast_model)
         self.discard_judgment_button.setEnabled(not busy and bool(sample))
         stats = (self.state.get("validation") or {}).get("session_stats") or (self.state.get("validation") or {}).get("stats") or {}
         self.finish_validation_button.setEnabled(not busy and not running and not pending and bool(analysis.get("model_id")) and stats.get("judged_total", 0) > 0)
         for button in self.validation_grid.buttons.values():
-            button.setEnabled(not busy and not pending)
+            button.setEnabled(not busy and not stale and not pending)
         if self._capture_force_valid() != getattr(self, "_force_display_valid", False):
             # A held snapshot may remain usable for controls while its much
             # faster six-axis display freshness limit has already elapsed.

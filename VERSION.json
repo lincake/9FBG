@@ -1,10 +1,10 @@
 {
   "product_name": "9FBG",
-  "version": "0.21.11",
+  "version": "0.23.3",
   "delivery_status": "source-development",
   "hardware_acceptance": "unloaded_verified_press_pending",
   "formal_training": "blocked_until_real_unloaded_and_press_comparison",
-  "focus": "show_saved_no_contact_round_count_in_selection_button",
+  "focus": "tsmixer_point_coverage_fix",
   "force_target_range_policy": "target_strictly_below_upper_v1",
   "gui": "PyQt6",
   "gui_runtime": "native_widgets_direct_python_service",

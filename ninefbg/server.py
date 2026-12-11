@@ -183,7 +183,8 @@ class Handler(SimpleHTTPRequestHandler):
             elif self.path == "/api/training/start":
                 allowed = {"session_ids", "method", "epochs", "batch_size", "learning_rate", "lr", "patience", "seed",
                            "position_loss_weight", "wrench_loss_weight", "cpu_threads",
-                           "max_spectrum_gap_ms", "adapt_legacy_unloaded", "training_mode", "base_model_id"}
+                           "max_spectrum_gap_ms", "adapt_legacy_unloaded", "training_mode", "base_model_id",
+                           "context_length", "prediction_length", "mixer_dim", "mixer_layers", "dropout"}
                 if set(data) - allowed:
                     raise ValueError("训练请求含未知字段")
                 result = self.service.training_start(data.get("session_ids"), data.get("method", "linear"),

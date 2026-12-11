@@ -6,7 +6,7 @@ import time
 import pytest
 
 from ninefbg.experiment import ExperimentManager, list_sessions
-from ninefbg.force_target_wrench import PROTOCOL, QUALITY_VERSION, RANGE_POLICY
+from ninefbg.force_target_wrench import PROTOCOL, QUALITY_VERSION, RANGE_POLICY, _label_values, NoContactLabelAccumulator
 from ninefbg.timed_wrench import SYNC_RULE
 from test_experiment import clock, context, force, settings, spectrum
 from test_timed_wrench import tick
@@ -55,6 +55,45 @@ def await_checkpoint(manager):
         time.sleep(.005)
     assert manager.writer.checkpoint_ready(token), manager.writer.status()
     return token
+
+
+def test_incremental_label_matcher_matches_full_history_for_ordered_source_streams():
+    accumulator = NoContactLabelAccumulator([0.] * 6, .1)
+    force_rows = []
+    spectra = []
+    for index in range(1000):
+        stamp = 10_000_000_000 + index * 40_000_000
+        row = {"stamp": stamp, "identity": ("force", index), "values": [0., 0., 0., 0., 0., 0.]}
+        sample = {"stamp": stamp + (index % 3 - 1) * 10_000_000, "identity": ("optical", index), "values": [1.] * 512}
+        force_rows.append(row)
+        spectra.append(sample)
+        accumulator.add_force(row)
+        accumulator.add_spectrum(sample)
+    expected = sum(_label_values(force_rows, [row["stamp"] for row in force_rows], sample["stamp"]) is not None for sample in spectra)
+    assert accumulator.valid == expected
+    assert accumulator.count == len(spectra)
+    assert len(accumulator.force_rows) <= accumulator.buffer_capacity
+    assert len(accumulator.pending_spectra) <= 2
+
+
+def test_no_contact_label_matcher_preserves_matches_when_callbacks_are_batched():
+    accumulator = NoContactLabelAccumulator([0.] * 6, .1)
+    force_rows = [{"stamp": 30_000_000_000 + index * 40_000_000,
+                   "identity": ("force", index), "values": [0., 0., 0., 0., 0., 0.]}
+                  for index in range(5)]
+    spectra = [{"stamp": row["stamp"] + 10_000_000, "identity": ("optical", index), "values": [1.] * 512}
+               for index, row in enumerate(force_rows[:-1])]
+    for sample in spectra:
+        accumulator.add_spectrum(sample)
+    for row in force_rows:
+        accumulator.add_force(row)
+    expected = sum(_label_values(force_rows, [row["stamp"] for row in force_rows], sample["stamp"]) is not None for sample in spectra)
+    assert accumulator.valid == expected
+    assert not accumulator.overflow
+    assert len(accumulator.force_rows) <= accumulator.buffer_capacity
+    assert len(accumulator.pending_spectra) == 0
+
+
 
 
 def test_start_records_before_pause_ack_and_long_waiting_contact_never_times_out(tmp_path, clock):
@@ -252,6 +291,9 @@ def test_target_is_latched_prompt_until_manual_finish_then_real_checkpoint_commi
         tick(manager, clock, 1015, [.3, -.2, 0, .001, -.001, .002])
         assert not manager.snapshot()["guided"]["can_finish"]
         tick(manager, clock, 1016, [.3, -.2, 0, .001, -.001, .002])
+        state = manager._timed["trial"]
+        assert len(state["main_spectra"]) == 16
+        assert len(state["force_samples"]) >= 16
         assert manager.snapshot()["guided"]["can_finish"]
         assert manager.snapshot()["guided"]["finish_block_reason"] is None
         for number in range(1017, 1117):

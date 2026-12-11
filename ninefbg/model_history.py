@@ -12,15 +12,15 @@ import stat
 import threading
 import uuid
 
-REGISTRY = {"M": ("models", "full"), "P": ("pilot_models", "pilot"), "S": ("spectral_models", "spectral_gru")}
+REGISTRY = {"M": ("models", "full"), "P": ("pilot_models", "pilot"), "S": ("spectral_models", "spectral_gru"), "X": ("timexer_models", "timexer_forecaster"), "T": ("tsmixer_models", "tsmixer_forecaster")}
 RECYCLE = "deleted_models"
 OPERATIONS = "model_history_operations"
 SCHEMA = "9fbg_model_recycle_v1"
 
 
 def model_id(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[MPS][A-Za-z0-9_-]{1,99}", value):
-        raise ValueError("模型标识须为 M、P 或 S 开头的有效保存标识")
+    if not isinstance(value, str) or not re.fullmatch(r"[MPSXT][A-Za-z0-9_-]{1,99}", value):
+        raise ValueError("模型标识须为 M、P、S、X 或 T 开头的有效保存标识")
     return value
 
 
@@ -56,7 +56,7 @@ def _active_paths(userdata, value):
     result = []
     for directory, _ in REGISTRY.values():
         root = _root(userdata, directory)
-        result.append(_child(root, value if directory == "spectral_models" else value + ".json"))
+        result.append(_child(root, value if directory in {"spectral_models", "timexer_models", "tsmixer_models"} else value + ".json"))
     return result
 
 
@@ -71,7 +71,7 @@ def model_path(userdata, value):
         raise ValueError("同名模型存在多个位置，无法确定来源")
     if not _exists(expected) or present != [expected]:
         raise ValueError("模型不存在、已移入回收区或保存位置不符")
-    if value[0] == "S" and not expected.is_dir() or value[0] != "S" and not expected.is_file():
+    if value[0] in {"S", "X", "T"} and not expected.is_dir() or value[0] not in {"S", "X", "T"} and not expected.is_file():
         raise ValueError("模型保存位置的文件类型无效")
     _inventory(expected, hashes=False)
     return expected
@@ -143,12 +143,64 @@ def _describe(userdata, value, path, *, verify_weights=True):
         if verify_weights and _file_hash(weights) != data["weights_sha256"]:
             raise ValueError("全谱模型权重哈希不匹配")
         _validate_spectral_sources(userdata, data)
+    elif kind == "tsmixer_forecaster":
+        data = _read_json(path / "metadata.json")
+        body = {key: item for key, item in data.items() if key != "model_sha256"}
+        options = data.get("training_options")
+        if (data.get("schema") != "9fbg_tsmixer_forecast_v1" or data.get("model_kind") != kind
+                or data.get("method") != "tsmixer_forecast" or data.get("model_id") != value
+                or data.get("formal_ready") is not False or data.get("license") != "MIT"
+                or data.get("model_sha256") != _digest(body) or not isinstance(options, dict)):
+            raise ValueError("TSMixer 研究模型清单身份或哈希无效")
+        from .spectral_training import checked_options
+        checked = checked_options({key: options[key] for key in (
+            "method", "context_length", "prediction_length", "epochs", "batch_size", "learning_rate",
+            "patience", "seed", "cpu_threads", "mixer_dim", "mixer_layers", "dropout",
+            "max_spectrum_gap_ms", "position_loss_weight") if key in options})
+        expected_architecture = {key: checked[key] for key in (
+            "context_length", "prediction_length", "mixer_dim", "mixer_layers", "dropout")}
+        expected_architecture["position_head"] = True
+        if data.get("architecture") != expected_architecture:
+            raise ValueError("TSMixer 模型结构与训练参数不一致")
+        weights = path / "weights.pt"
+        if not weights.is_file() or not 0 < weights.stat().st_size <= 512 * 1024 * 1024:
+            raise ValueError("TSMixer 权重不存在或大小无效")
+        if verify_weights and _file_hash(weights) != data.get("weights_sha256"):
+            raise ValueError("TSMixer 权重哈希不匹配")
+    elif kind == "timexer_forecaster":
+        data = _read_json(path / "metadata.json")
+        body = {key: item for key,item in data.items() if key != "model_sha256"}
+        if (data.get("schema") not in {"9fbg_timexer_forecast_v1", "9fbg_timexer_forecast_v2"} or data.get("model_kind") != kind
+                or data.get("method") != "timexer_forecast" or data.get("model_id") != value
+                or data.get("formal_ready") is not False or data.get("license") != "MIT"
+                or data.get("model_sha256") != _digest(body)):
+            raise ValueError("TimeXer 研究模型清单身份或哈希无效")
+        weights = path / "weights.pt"
+        if not weights.is_file() or not 0 < weights.stat().st_size <= 512 * 1024 * 1024:
+            raise ValueError("TimeXer 权重不存在或大小无效")
+        if verify_weights and _file_hash(weights) != data.get("weights_sha256"):
+            raise ValueError("TimeXer 权重哈希不匹配")
+        if data.get("schema") == "9fbg_timexer_forecast_v2":
+            point_head = data.get("point_recognition")
+            architecture = data.get("architecture")
+            expected_labels = [f"P{i:02d}" for i in range(1, 26)] + ["NO_CONTACT"]
+            if (not isinstance(point_head, dict) or point_head.get("class_count") != 26
+                    or point_head.get("label_order") != expected_labels
+                    or point_head.get("supervision") != "trusted_position_mask_plus_trusted_no_contact_masked_ambiguous"
+                    or point_head.get("minimum_confidence") != .60
+                    or not isinstance(point_head.get("untrained_classes"), list)
+                    or any(label not in expected_labels for label in point_head["untrained_classes"])
+                    or not isinstance(architecture, dict) or architecture.get("position_head") is not True):
+                raise ValueError("TimeXer 点位识别头定义无效")
+        elif data.get("schema") == "9fbg_timexer_forecast_v1":
+            if data.get("architecture", {}).get("position_head", False):
+                raise ValueError("TimeXer v1 清单不能声明点位识别头")
     else:
         data = _read_json(path)
         _validate_live_pilot(data, userdata) if kind == "pilot" else validate_bundle(data)
         if data.get("algorithm_version") != ALGORITHM_VERSION or data.get("source_kind") != "hardware":
             raise ValueError("模型固定算法或真实来源定义不符")
-    method = data.get("method", "spectral_gru") if kind == "spectral_gru" else data.get("primary_method", "linear")
+    method = data.get("method", "spectral_gru") if kind in {"spectral_gru", "timexer_forecaster", "tsmixer_forecaster"} else data.get("primary_method", "linear")
     created = _model_time(data.get("created_utc"))
     points = data.get("trained_point_ids", data.get("point_ids", []))
     return {"model_id": value, "model_kind": kind, "method": method,
@@ -250,9 +302,9 @@ class ModelHistory:
 
     def _locations(self, value):
         directory = _root(self.userdata, REGISTRY[value[0]][0])
-        active = _child(directory, value if value[0] == "S" else value+".json")
+        active = _child(directory, value if value[0] in {"S", "X", "T"} else value + ".json")
         container = _child(_root(self.userdata, RECYCLE), value)
-        payload = _child(container, "payload" if value[0] == "S" else "payload.json")
+        payload = _child(container, "payload" if value[0] in {"S", "X", "T"} else "payload.json")
         return active, container, payload
 
     def _archive(self, value):
@@ -261,8 +313,8 @@ class ModelHistory:
             raise ValueError("回收模型不存在")
         manifest = _read_json(_child(container, "manifest.json"))
         body = {key: item for key, item in manifest.items() if key != "manifest_sha256"}
-        relative = REGISTRY[value[0]][0] + "/" + (value if value[0] == "S" else value + ".json")
-        payload_name = "payload" if value[0] == "S" else "payload.json"
+        relative = REGISTRY[value[0]][0] + "/" + (value if value[0] in {"S", "X", "T"} else value + ".json")
+        payload_name = "payload" if value[0] in {"S", "X", "T"} else "payload.json"
         if (manifest.get("schema") != SCHEMA or manifest.get("model_id") != value
                 or manifest.get("original_relative_path") != relative or manifest.get("payload_name") != payload_name
                 or manifest.get("manifest_sha256") != _digest(body)):
@@ -293,8 +345,8 @@ class ModelHistory:
                 if not root.is_dir():
                     continue
                 for path in root.iterdir():
-                    value = path.name if prefix == "S" else path.stem
-                    if path.name.startswith(".") or not value.startswith(prefix) or prefix != "S" and path.suffix != ".json":
+                    value = path.name if prefix in {"S", "X", "T"} else path.stem
+                    if path.name.startswith(".") or not value.startswith(prefix) or prefix not in {"S", "X", "T"} and path.suffix != ".json":
                         continue
                     row = {**deepcopy(rich.get(value, {})), "model_id": value, "model_kind": kind,
                            "deleted": False, "loadable": False, "deletable": False, "restorable": False, "history_error": None}
@@ -344,14 +396,14 @@ class ModelHistory:
                     if any(_exists(p) for p in _active_paths(self.userdata, value)):
                         raise ValueError("活动位置已有同名模型，不能覆盖恢复")
                     directory = _root(self.userdata, REGISTRY[value[0]][0])
-                    active = _child(directory, value if value[0] == "S" else value + ".json")
+                    active = _child(directory, value if value[0] in {"S", "X", "T"} else value + ".json")
                 else:
                     active = model_path(self.userdata, value)
                     summary = _describe(self.userdata, value, active)
                     container = _child(_root(self.userdata, RECYCLE), value)
                     if _exists(container):
                         raise ValueError("回收区已有同名模型，不会覆盖")
-                    payload = container / ("payload" if value[0] == "S" else "payload.json")
+                    payload = container / ("payload" if value[0] in {"S", "X", "T"} else "payload.json")
                     manifest = {"schema": SCHEMA, "model_id": value, "model_summary": summary,
                                 "deleted_utc": datetime.now(timezone.utc).isoformat(),
                                 "original_relative_path": active.relative_to(self.userdata.resolve()).as_posix(),

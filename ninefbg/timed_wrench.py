@@ -71,7 +71,7 @@ def spectrum(frame):
 
 def timed_settings(value):
     protocol = value.get("acquisition_protocol")
-    if protocol not in {None, "manual_v1", "guided_round_v1", PROTOCOL, "force_target_wrench_v1"}:
+    if protocol not in {None, "manual_v1", "guided_round_v1", PROTOCOL, "force_target_wrench_v1", "no_contact_spectrum_v1"}:
         raise ValueError("未知实验采集协议")
     if protocol != PROTOCOL:
         return
@@ -171,10 +171,16 @@ class TimedWrenchMixin:
     def _timed_baseline_ready(self):
         baseline = self.baseline
         samples = self._timed["spectra"]
-        if (baseline.get("status") != "collecting" or baseline.get("force_zero") is None
+        spectrum_only = self.settings.get("acquisition_protocol") == "no_contact_spectrum_v1"
+        if (baseline.get("status") != "collecting"
+                or not spectrum_only and baseline.get("force_zero") is None
                 or len(samples) < 12 or samples[-1]["stamp"] - samples[0]["stamp"] < 400_000_000):
             return
-        effective = max(time.perf_counter_ns(), samples[-1]["stamp"], (baseline.get("force_source_stamps_ns") or [0])[-1])
+        spectrum_only = self.settings.get("acquisition_protocol") == "no_contact_spectrum_v1"
+        effective_sources = [samples[-1]["stamp"]]
+        if not spectrum_only and baseline.get("force_source_stamps_ns"):
+            effective_sources.append(baseline["force_source_stamps_ns"][-1])
+        effective = max(time.perf_counter_ns(), *effective_sources)
         reference = self._timed_reference(samples, baseline["baseline_id"], effective)
         self._timed_assign_reference(baseline, reference)
         baseline.update(status="ready", ready=True, effective_monotonic_ns=effective)
@@ -331,22 +337,38 @@ class TimedWrenchMixin:
         if annotation["phase"] == "waiting_training":
             return
         timestamp, key = stamp(frame), identity(frame)
-        if key in state["force_seen"]:
+        accumulator = state.get("label_accumulator")
+        if accumulator is not None:
+            previous_key = state.get("last_no_contact_force_identity")
+            duplicate = (key == previous_key or key is not None and previous_key is not None
+                         and key[0] == previous_key[0] and type(key[1]) is type(previous_key[1])
+                         and key[1] <= previous_key[1])
+        else:
+            duplicate = key in state["force_seen"]
+        if duplicate:
             state["faults"].add("六轴源帧身份重复")
             return
         if key:
-            state["force_seen"].add(key)
+            if accumulator is not None:
+                state["last_no_contact_force_identity"] = key
+            else:
+                state["force_seen"].add(key)
         state["force_total"] += 1
         if values is None or not trusted(frame) or frame.get("stream_epoch") != self.context["force_epoch"]:
             state["faults"].add("六轴源帧无效或时段改变")
             return
         previous = state["last_force_ns"]
         if previous is not None and (timestamp <= previous or timestamp - previous > self._wrench_rules()["maximum_force_gap_ms"] * 1e6):
-            state["faults"].add("六轴源帧时间乱序或间断")
+            state["faults"].add("六轴源帧时间间断")
         state["last_force_ns"] = timestamp
         state["force_valid"] += 1
         record = {"stamp": timestamp, "identity": key, "values": list(values)}
-        state["force_samples"].append(record)
+        if accumulator is not None and annotation["phase"] == "preload":
+            state["no_contact_seed_force"] = record
+        elif accumulator is not None and annotation["phase"] == "no_contact":
+            accumulator.add_force(record)
+        else:
+            state["force_samples"].append(record)
         norm = self._timed["force_norm_N"]
         state["peak_force_norm_N"] = max(state["peak_force_norm_N"], norm or 0)
         if norm is not None and norm > self.settings["max_force_norm_N"]:

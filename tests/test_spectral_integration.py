@@ -312,8 +312,8 @@ def test_training_start_API_forwards_false_adaptation_and_gap_keeps_legacy_dispa
     calls = []
     with idle_server(tmp_path/"no-training-data") as (service, url):
         def fake_start(session_ids, method="linear", options=None):
-            if method == "spectral_gru":
-                checked_options(options)  # The real worker option validator.
+            if method in {"spectral_gru", "tsmixer_forecast"}:
+                checked_options({**(options or {}), "method": method})  # The real worker option validator.
             calls.append((session_ids, method, deepcopy(options)))
             return {"accepted": True, "method": method}
         monkeypatch.setattr(service, "training_start", fake_start)
@@ -332,6 +332,12 @@ def test_training_start_API_forwards_false_adaptation_and_gap_keeps_legacy_dispa
             with post(url, "/api/training/start", payload) as response:
                 assert json.load(response)["method"] == expected
             assert calls[-1] == (["legacy-source"], expected, {})
+        mixer_options = {"context_length": 32, "prediction_length": 4, "mixer_dim": 48,
+                         "mixer_layers": 3, "dropout": .2, "position_loss_weight": 1.}
+        with post(url, "/api/training/start", {"session_ids": ["ended-source"],
+                  "method": "tsmixer_forecast", **mixer_options}) as response:
+            assert response.status == 200 and json.load(response)["accepted"]
+        assert calls[-1] == (["ended-source"], "tsmixer_forecast", mixer_options)
         accepted_count = len(calls)
         for field in ("interop_threads", "unknown_parameter"):
             with pytest.raises(urllib.error.HTTPError) as error:

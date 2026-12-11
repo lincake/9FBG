@@ -5,6 +5,8 @@ from copy import deepcopy
 import math
 
 NO_CONTACT_POINT_ID = "NO_CONTACT"
+NO_CONTACT_SPECTRUM_QUALITY_VERSION = "no_contact_spectrum_quality_v1"
+NO_CONTACT_SPECTRUM_LABEL = "no_contact_spectrum_only"
 NO_CONTACT_QUALITY_VERSION = "no_contact_quality_v1"
 CONTACT_LABEL_VERSION = "contact_label_v1"
 

@@ -5,9 +5,9 @@ import time
 
 import pytest
 
-from ninefbg.experiment import ExperimentManager, list_sessions
+from ninefbg.experiment import ExperimentManager, list_sessions, _session_summary
 from ninefbg.no_contact import NO_CONTACT_POINT_ID, validate_no_contact_trial
-from test_experiment import clock, context, force, settings, spectrum, sync
+from test_experiment import clock, context, force, result, settings, spectrum, sync
 from test_drift_capture_integration import fitted
 
 
@@ -44,8 +44,8 @@ def begin_no_contact(root, clock, *, capture_mode="full_spectrum", repetitions=3
         raw = spectrum(timestamp, number)
         source = force(timestamp, number, values)
         source["stale"] = stale
-        assert manager.on_force(source)
-        assert manager.on_spectrum(raw)
+        assert manager.on_force(source), manager.error
+        assert manager.on_spectrum(raw), manager.error
         assert manager.on_result(fitted(raw), sync(number, number, values))
         number += 1
 
@@ -82,6 +82,238 @@ def acknowledge_no_contact_save(manager):
             break
         time.sleep(.005)
     assert manager.trial_id is None, manager.snapshot()
+
+
+@pytest.mark.parametrize("capture_mode", ["full_spectrum", "peak_drift"])
+def test_session_summary_accumulates_only_accepted_no_contact_recording_duration(tmp_path, clock, capture_mode):
+    paths = [no_contact_archive(tmp_path, clock, capture_mode=capture_mode) for _ in range(2)]
+    # These are independent fixtures; combine their trial records in one summary input
+    # to exercise the session accumulator without relying on wall-clock delays.
+    manifests = [json.loads((path/"manifest.json").read_text(encoding="utf-8")) for path in paths]
+    trials = [trial for manifest in manifests for trial in manifest["final"]["trials"]]
+    trials[0]["quality"]["metrics"]["no_contact_recorded_duration_s"] = 43200.
+    trials[1]["quality"]["metrics"]["no_contact_recorded_duration_s"] = 43200.
+    trials[1]["trial_id"] = "T0002"
+    combined = {**manifests[0], "final": {**manifests[0]["final"], "trials": trials}}
+
+    summary = _session_summary(combined)
+
+    assert summary["accepted_no_contact_duration_s"] == 86400.
+    assert summary["no_contact_goal_s"] == 86400
+
+    for bad_duration in (True, -1, float("nan"), float("inf"), None):
+        trials[1]["quality"]["metrics"]["no_contact_recorded_duration_s"] = bad_duration
+        assert _session_summary(combined)["accepted_no_contact_duration_s"] == 43200.
+    trials[1]["quality"]["metrics"].pop("no_contact_recorded_duration_s")
+    assert _session_summary(combined)["accepted_no_contact_duration_s"] == 43200.
+    trials[1]["status"] = "aborted"
+    assert _session_summary(combined)["accepted_no_contact_duration_s"] == 43200.
+
+
+
+def test_spectrum_only_no_contact_protocol_validates_without_force_source(tmp_path, clock):
+    manager = ExperimentManager(tmp_path)
+    active = context(clock.now)
+    active["force_connected"] = False
+    active["force_epoch"] = None
+    active["force"] = {"stream_epoch": None, "stale": True, "valid": False}
+    setup = settings(acquisition_protocol="no_contact_spectrum_v1", capture_mode="full_spectrum",
+                     sample_rate_hz=25)
+    try:
+        snapshot = manager.start(setup, active)
+        assert manager.settings["acquisition_protocol"] == "no_contact_spectrum_v1"
+        assert snapshot["running"]
+    finally:
+        manager.stop()
+
+
+def test_spectrum_only_no_contact_capture_does_not_require_force_device(tmp_path, clock):
+    manager = ExperimentManager(tmp_path)
+    active = context(clock.now)
+    active["force_connected"] = False
+    active["force_epoch"] = None
+    active["force"] = {"stream_epoch": None, "stale": True, "valid": False}
+    setup = settings(acquisition_protocol="no_contact_spectrum_v1", capture_mode="full_spectrum",
+                     sample_rate_hz=25)
+    try:
+        manager.start(setup, active)
+        manager.select_point(NO_CONTACT_POINT_ID)
+        manager.baseline_request(True, active)
+        for number in range(100, 112):
+            assert manager.on_spectrum(spectrum(clock.advance(40), number)), manager.error
+        assert manager.baseline["ready"]
+        manager.trial("start", active)
+        for number in range(200, 280):
+            assert manager.on_spectrum(spectrum(clock.advance(40), number)), manager.error
+        assert manager.phase == "no_contact"
+        assert manager.snapshot()["guided"]["can_finish"]
+        manager.trial("finish", None)
+        for number in range(280, 292):
+            assert manager.on_spectrum(spectrum(clock.advance(40), number)), manager.error
+        trial = manager._trials["T0001"]
+        assert trial["status"] == "completed"
+        assert trial["quality"]["accepted"] is True
+        assert trial["quality"]["metrics"]["force_frames"] == 0
+        assert trial["quality"]["metrics"]["six_axis_labels"] == "not_collected"
+        path = manager.writer.path
+        manager.stop()
+        manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["final"]["trials"][0]["capture_origin"] == "spectrum_only_no_force"
+    finally:
+        manager.stop()
+
+
+
+
+def test_spectrum_only_reference_setup_accepts_fit_result_before_reference_is_ready(tmp_path, clock):
+    manager = ExperimentManager(tmp_path)
+    active = context(clock.now)
+    active["force_connected"] = False
+    active["force_epoch"] = None
+    active["force"] = {"stream_epoch": None, "stale": True, "valid": False}
+    setup = settings(acquisition_protocol="no_contact_spectrum_v1", capture_mode="full_spectrum",
+                     sample_rate_hz=25)
+    try:
+        manager.start(setup, active)
+        manager.select_point(NO_CONTACT_POINT_ID)
+        manager.baseline_request(True, active)
+
+        assert manager.on_result(result(clock.advance(40), 100, version=2), {"valid": False})
+        assert manager.running
+        assert manager.error is None
+    finally:
+        manager.stop()
+
+
+def test_spectrum_only_finish_gate_requires_existing_minimum_then_waits_for_manual_finish(tmp_path, clock):
+    manager = ExperimentManager(tmp_path)
+    active = context(clock.now)
+    active["force_connected"] = False
+    active["force_epoch"] = None
+    active["force"] = {"stream_epoch": None, "stale": True, "valid": False}
+    setup = settings(acquisition_protocol="no_contact_spectrum_v1", capture_mode="full_spectrum",
+                     sample_rate_hz=25)
+    try:
+        manager.start(setup, active)
+        manager.select_point(NO_CONTACT_POINT_ID)
+        manager.baseline_request(True, active)
+        for number in range(100, 112):
+            manager.on_spectrum(spectrum(clock.advance(40), number))
+        manager.trial("start", active)
+
+        for number in range(200, 215):
+            manager.on_spectrum(spectrum(clock.advance(40), number))
+        assert manager.snapshot()["guided"]["can_finish"] is False
+        for number in range(215, 220):
+            manager.on_spectrum(spectrum(clock.advance(40), number))
+        assert manager.snapshot()["guided"]["can_finish"] is True
+
+        for number in range(220, 245):
+            manager.on_spectrum(spectrum(clock.advance(40), number))
+        assert manager.trial_id == "T0001"
+        assert manager.phase == "no_contact"
+        assert manager.snapshot()["guided"]["can_finish"] is True
+
+        manager.trial("finish", None)
+        assert manager.trial_id is None
+        assert manager._trials["T0001"]["status"] == "completed"
+    finally:
+        manager.stop()
+
+
+    from ninefbg.spectral_data import load_dataset
+    manager = ExperimentManager(tmp_path)
+    active = context(clock.now)
+    active["force_connected"] = False
+    active["force_epoch"] = None
+    active["force"] = {"stream_epoch": None, "stale": True, "valid": False}
+    setup = settings(acquisition_protocol="no_contact_spectrum_v1", capture_mode="full_spectrum",
+                     sample_rate_hz=25)
+    try:
+        manager.start(setup, active)
+        manager.select_point(NO_CONTACT_POINT_ID)
+        manager.baseline_request(True, active)
+        for number in range(100, 112):
+            manager.on_spectrum(spectrum(clock.advance(40), number))
+        manager.trial("start", active)
+        for number in range(200, 252):
+            manager.on_spectrum(spectrum(clock.advance(40), number))
+        for number in range(252, 332):
+            assert manager.on_spectrum(spectrum(clock.advance(40), number))
+            # A connected-but-out-of-range PX6D stream remains raw evidence only;
+            # it is not an acceptance input for the spectrum-only protocol.
+            force_frame = force(clock.now, number, [50., 0., 0., 10., 0., 0.])
+            assert manager.on_force(force_frame)
+        manager.trial("finish", None)
+        path = manager.writer.path
+        manager.stop()
+        summary = next(row for row in list_sessions(tmp_path) if row["session_id"] == path.name)
+        assert summary["spectrum_only_no_contact_duration_s"] > 0
+        assert summary["spectrum_only_no_contact_trial_count"] == 1
+        assert summary["accepted_no_contact_trial_count"] == 0
+        data = load_dataset(tmp_path, [path.name])
+        assert data["contact_mask"].any()
+        assert not data["contact"][data["contact_mask"]].any()
+        assert not data["position_mask"].any()
+        assert not data["wrench_mask"].any()
+    finally:
+        manager.stop()
+
+
+def test_no_contact_capture_does_not_require_force_zero_or_label_coverage(tmp_path, clock):
+    manager, tick = begin_no_contact(tmp_path, clock)
+    try:
+        state = manager._timed["trial"]
+        state["label_accumulator"].valid = 0
+        state["label_accumulator"].count = 100
+        state["label_accumulator"].rejected = 100
+        assert manager._target_finish_permission()[0]
+        manager.baseline["force_noise_axes"] = [0.] * 6
+        manager.baseline["force_zero"] = None
+        assert manager._target_finish_permission()[0]
+    finally:
+        manager.stop()
+
+
+def test_no_contact_short_spikes_do_not_become_training_negative_frames():
+    from ninefbg.no_contact_quality import (ExcursionState, excluded_spectrum_window,
+                                            update_excursion)
+
+    state = ExcursionState()
+    assert not update_excursion(state, True)
+    assert state.spike_frames == 1 and state.consecutive == 1
+    assert not update_excursion(state, False)
+    assert state.consecutive == 0
+    assert not update_excursion(state, True)
+    assert not update_excursion(state, True)
+    assert not update_excursion(state, True)
+    assert not update_excursion(state, True)
+    assert update_excursion(state, True)
+    assert state.peak_consecutive == 5
+    assert excluded_spectrum_window(1_000_000_000) == (955_000_000, 1_045_000_000)
+
+
+def test_no_contact_spike_endpoint_excludes_synchronized_spectra_only():
+    from ninefbg.no_contact_quality import spectrum_affected_by_excursion
+
+    spike = 10_000_000_000
+    assert spectrum_affected_by_excursion(spike, [spike])
+    assert spectrum_affected_by_excursion(spike - 45_000_000, [spike])
+    assert spectrum_affected_by_excursion(spike + 45_000_000, [spike])
+    assert not spectrum_affected_by_excursion(spike - 45_000_001, [spike])
+    assert not spectrum_affected_by_excursion(spike + 45_000_001, [spike])
+
+
+def test_validate_no_contact_spike_metrics_are_finite_and_consistent():
+    from ninefbg.no_contact_quality import (ExcursionState, SUSTAINED_EXCURSION_LIMIT_FRAMES,
+                                            update_excursion)
+
+    assert SUSTAINED_EXCURSION_LIMIT_FRAMES == 5
+    state = ExcursionState()
+    for exceeded in (True, True, False, True):
+        update_excursion(state, exceeded)
+    assert state.spike_frames == 3
+    assert state.peak_consecutive == 2
 
 
 @pytest.mark.parametrize("capture_mode", ["full_spectrum", "peak_drift"])
@@ -154,6 +386,9 @@ def test_no_contact_count_is_independent_and_can_repeat_or_switch_after_each_sav
             assert active["point_progress_percent"] is None
             for _ in range(30):
                 tick()
+                accumulator = manager._timed["trial"]["label_accumulator"]
+                assert len(accumulator.force_rows) <= accumulator.buffer_capacity
+                assert len(accumulator.pending_spectra) <= accumulator.buffer_capacity
             finish_no_contact(manager, tick, clock)
             saved = manager.snapshot()["guided"]
             assert saved["step"] == "round_complete"
@@ -287,9 +522,77 @@ def test_no_contact_selection_and_count_wait_for_durable_save(tmp_path, clock, m
         manager.stop()
 
 
+@pytest.mark.parametrize("burst_length", [1, 4])
+def test_short_no_contact_force_excursions_are_excluded_without_ending_capture(tmp_path, clock, burst_length):
+    manager, tick = begin_no_contact(tmp_path, clock)
+    try:
+        for index in range(burst_length):
+            tick([.11, 0, 0, 0, 0, 0])
+        state = manager._timed["trial"]
+        assert manager.phase == "no_contact"
+        assert state["no_contact_excursion"].consecutive == burst_length
+        assert len(state["no_contact_excursion"].stamps_ns) == burst_length
+        assert manager.snapshot()["guided"]["capture_note"] is not None
+        assert "尖峰同步窗口不作负类" in manager.snapshot()["guided"]["capture_note"]
+        assert not any("质量故障" in fault for fault in state["faults"])
+        assert manager.phase == "no_contact"
+        if burst_length == 4:
+            assert not manager.snapshot()["guided"]["can_finish"]
+        for _ in range(60):
+            tick()
+        assert manager.snapshot()["guided"]["can_finish"]
+        finish_no_contact(manager, tick, clock)
+        trial = manager._trials["T0001"]
+        metrics = trial["quality"]["metrics"]
+        assert metrics["spike_frames"] == burst_length
+        assert metrics["peak_sustained_excursion_frames"] == burst_length
+        path = manager.writer.path
+        manager.stop()
+        from ninefbg.spectral_data import _no_contact_quality_evidence
+        manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+        spectra = [json.loads(line) for line in (path / "raw_spectra.jsonl").read_text(encoding="utf-8").splitlines()]
+        forces = [json.loads(line) for line in (path / "raw_force.jsonl").read_text(encoding="utf-8").splitlines()]
+        _no_contact_quality_evidence(trial, manifest["settings"]["no_contact_criteria"],
+                                     manifest["final"]["baseline_history"][0], spectra, forces)
+    finally:
+        manager.stop()
+def test_no_contact_sustained_force_excursion_faults_on_fifth_frame(tmp_path, clock):
+    manager, tick = begin_no_contact(tmp_path, clock)
+    try:
+        for index in range(4):
+            tick([.11, 0, 0, 0, 0, 0])
+            assert manager.phase == "no_contact"
+        tick([.11, 0, 0, 0, 0, 0])
+        state = manager._timed["trial"]
+        assert state["no_contact_excursion"].consecutive == 5
+        assert "无接触六轴超限连续达到 5 帧" in state["faults"]
+        assert not manager.snapshot()["guided"]["can_finish"]
+    finally:
+        manager.stop()
+
+
+@pytest.mark.parametrize("gap_ms", [300, 700])
+def test_no_contact_monotonic_source_gaps_keep_recording_and_cannot_be_accepted(tmp_path, clock, gap_ms):
+    manager, tick = begin_no_contact(tmp_path, clock)
+    try:
+        tick(ms=gap_ms)
+        for _ in range(30):
+            tick()
+        guided = manager.snapshot()["guided"]
+        assert manager.phase == "no_contact"
+        assert guided["can_finish"]
+        finish_no_contact(manager, tick, clock)
+        quality = manager.snapshot()["guided"]["last_quality"]
+        assert quality["accepted"] is False
+        assert "六轴源帧时间间断" in quality["reasons"]
+        assert manager.snapshot()["guided"]["no_contact_accepted"] == 0
+    finally:
+        manager.stop()
+
+
 @pytest.mark.parametrize("wrench,ms,stale", [([.2, 0, 0, 0, 0, 0], 40, False),
                                            ([0, 0, 0, .01, 0, 0], 40, False),
-                                           (None, 121, False), (None, 40, True)])
+                                           (None, 40, True)])
 def test_press_torque_gap_or_untrusted_source_cannot_be_saved_as_no_contact(tmp_path, clock, wrench, ms, stale):
     manager, tick = begin_no_contact(tmp_path, clock)
     try:
@@ -297,12 +600,29 @@ def test_press_torque_gap_or_untrusted_source_cannot_be_saved_as_no_contact(tmp_
         for _ in range(25):
             tick()
         assert not manager.snapshot()["guided"]["can_finish"]
-        with pytest.raises(ValueError, match="质量故障"):
-            manager.trial("finish", context(clock.now))
+        if stale:
+            with pytest.raises(ValueError, match="质量故障"):
+                manager.trial("finish", context(clock.now))
+        else:
+            with pytest.raises(ValueError):
+                manager.trial("finish", context(clock.now))
         manager.trial("abort", context(clock.now))
-        assert not manager.snapshot()["guided"]["last_quality"]["accepted"]
         assert manager.snapshot()["guided"]["no_contact_accepted"] == 0
         assert manager.snapshot()["guided"]["no_contact_attempts"] == 1
+    finally:
+        manager.stop()
+
+
+def test_no_contact_timestamp_regression_remains_a_blocking_quality_fault(tmp_path, clock):
+    manager, tick = begin_no_contact(tmp_path, clock)
+    try:
+        state = manager._timed["trial"]
+        state["last_force_ns"] += 100_000_000
+        tick()
+        assert not manager.snapshot()["guided"]["can_finish"]
+        assert any("六轴源帧时间间断" in fault for fault in manager.snapshot()["guided"]["quality_faults"])
+        manager.trial("abort", context(clock.now))
+        assert manager.snapshot()["guided"]["no_contact_accepted"] == 0
     finally:
         manager.stop()
 

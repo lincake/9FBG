@@ -120,6 +120,9 @@ class AcquisitionService:
     def _wrench_protocol(self):
         return self.experiment.settings.get("acquisition_protocol") in {"timed_wrench_v1", "force_target_wrench_v1"}
 
+    def _force_capture_protocol(self):
+        return self._wrench_protocol()
+
     def _ensure_spectral_coordinator(self):
         if self._spectral_coordinator is None:
             self._spectral_coordinator = threading.Thread(target=self._coordinate_spectral,
@@ -208,6 +211,8 @@ class AcquisitionService:
     def experiment_start(self, settings):
         with self.command_lock:
             self.analysis._refresh_spectral_training()
+            if self.analysis.is_timexer() and self.analysis.inference_active:
+                raise ValueError("时序模型实时预测期间不能开始采集会话；请先结束预测")
             if self.analysis.busy and self.analysis.training.get("method") not in {"spectral_gru", "drift_gru"}:
                 raise ValueError("模型处理尚未结束，请等待完成后再建立采集会话")
             if self.recording:
@@ -274,6 +279,8 @@ class AcquisitionService:
     def experiment_trial(self, action):
         with self.command_lock:
             self.experiment.trial(action, self.snapshot())
+            if self.experiment.settings.get("acquisition_protocol") == "no_contact_spectrum_v1":
+                return self.snapshot()
             if self._wrench_protocol():
                 if action in {"start", "abort", "finish", "end"}:
                     self.analysis.spectral_runtime.invalidate("试次边界已改变，等待 16 个连续源帧", reference=False)
@@ -342,8 +349,11 @@ class AcquisitionService:
             if self.experiment.snapshot().get("running"):
                 raise ValueError("实验会话内请使用试次无载基线操作")
             self.analysis.require_reference_enabled()
-            if not self.running or self.stop_event.is_set() or self.mode != "hardware":
-                raise ValueError("请先连接真实光谱设备，再建立独立测试参考")
+            if self.analysis.is_timexer():
+                if not self.running or self.stop_event.is_set() or self.mode != "hardware":
+                    raise ValueError("请连接真实光谱与 PX6D 设备，再建立未来预测参考")
+                self.analysis.request_truth_zero({**self.snapshot(), "force_connected": bool(self.latest_force and not self.latest_force.get("stale"))})
+                return self.snapshot()
             if self.analysis.is_spectral():
                 if self.analysis.spectral_runtime.is_drift():
                     # Fixed FBG identities need the existing explicitly
@@ -394,12 +404,12 @@ class AcquisitionService:
     def training_start(self, session_ids, method="linear", options=None):
         with self.command_lock:
             experiment = self.experiment.snapshot()
-            if experiment.get("running") and method not in {"spectral_gru", "drift_gru"}:
+            if experiment.get("running") and method not in {"spectral_gru", "drift_gru", "timexer_forecast", "tsmixer_forecast"}:
                 raise ValueError("请先保存结束采集会话，再开始训练")
             if experiment.get("running") and (not self._wrench_protocol() or experiment.get("trial_id")):
                 raise ValueError("MLP＋GRU 训练请在六维采集的试次间隙启动；活动轮次保持采集保护")
             result = self.analysis.start_job("train", session_ids, {**(options or {}), "method": method})
-            if method in {"spectral_gru", "drift_gru"}:
+            if method in {"spectral_gru", "drift_gru", "timexer_forecast", "tsmixer_forecast"}:
                 self._ensure_spectral_coordinator()
             return result
 
@@ -430,10 +440,11 @@ class AcquisitionService:
     def analysis_load(self, model_id, unloaded_confirmed=False):
         with self.command_lock:
             experiment = self.experiment.snapshot()
-            spectral_candidate = isinstance(model_id, str) and (model_id.startswith("S") or (self.userdata / "spectral_models" / model_id).is_dir())
-            if experiment.get("running") and (not spectral_candidate or not self._wrench_protocol() or experiment.get("trial_id")):
-                raise ValueError("请先保存结束采集会话，再载入模型进行模型推理")
-            if spectral_candidate:
+            is_forecaster = isinstance(model_id, str) and model_id.startswith(("X", "T"))
+            spectral_candidate = isinstance(model_id, str) and (model_id.startswith(("S", "X", "T")) or (self.userdata / "spectral_models" / model_id).is_dir() or (self.userdata / "timexer_models" / model_id).is_dir() or (self.userdata / "tsmixer_models" / model_id).is_dir())
+            if experiment.get("running") and (is_forecaster or not spectral_candidate or not self._wrench_protocol() or experiment.get("trial_id")):
+                raise ValueError("请先结束并保存采集会话，再载入模型进行推理")
+            if spectral_candidate and not is_forecaster:
                 zero = (experiment.get("baseline") or {}) if experiment.get("running") else self.analysis.truth_zero
                 offsets = zero.get("force_zero", zero.get("offsets"))
                 epoch = zero.get("force_epoch", zero.get("epoch"))
@@ -449,6 +460,9 @@ class AcquisitionService:
                     raise ValueError("切换全谱模型前，请明确确认当前无接触；新模型应用后重新建立 S0")
             result = self.analysis.load(model_id)
             self._spectral_experiment_reference_id = None
+            if result.get("model_kind") in {"timexer_forecaster", "tsmixer_forecaster"}:
+                self.validation.configure(result.get("model_sha256", ""), model_id)
+                return {**result, **self.snapshot()}
             with self.tracker_lock:
                 self.tracker.end_press()
                 self.test_reference_freeze = False
@@ -493,6 +507,8 @@ class AcquisitionService:
 
     def validation_freeze(self, actual_point_id=None, wrench_tolerances=None):
         with self.command_lock:
+            if self.analysis.is_timexer():
+                raise ValueError("时序预测输出是未来力预测，不属于当前力反演验证；请使用预测结果查看，不可冻结为当前力证据")
             if self.analysis.is_spectral():
                 return self._spectral_validation_freeze(actual_point_id, wrench_tolerances)
             if actual_point_id is not None and (not isinstance(actual_point_id, str)
@@ -1238,6 +1254,10 @@ class AcquisitionService:
         analysis = self.analysis.snapshot(tracker, force, sync, experiment, source_kind=frame.get("source_kind"))
         if analysis.get("model_kind") == "spectral_gru":
             self._spectral_comparison(analysis, force, experiment)
+        elif analysis.get("model_kind") in {"timexer_forecaster", "tsmixer_forecaster"}:
+            analysis["truth_zero"] = {"ready": False, "pending": False, "reason": "时序模型输出为未来预测，不提供当前力对照"}
+            analysis["test_reference"]["ready"] = bool(self.analysis.forecast_reference)
+            analysis["inference_metrics"] = {"submitted": len(self.analysis.forecast_frames), "completed": int((analysis.get("prediction") or {}).get("valid") is True)}
         validation = self.validation.snapshot(analysis.get("model_id"), analysis.get("model_sha256"))
         response = {"product": PRODUCT, "version": VERSION, "running": running,
                       "stopping": stopping, "stopped": stopped, "mode": mode, "error": error,
@@ -1285,7 +1305,15 @@ class AcquisitionService:
                 if zero.get("ready") or zero.get("pending"):
                     zero.update(ready=False, pending=False, offsets=None,
                         reason="PX6D 已断开或过期；测试真值零点需重新确认")
-        if response["analysis"].get("model_kind") == "spectral_gru":
+        if response["analysis"].get("model_kind") in {"timexer_forecaster", "tsmixer_forecaster"}:
+            stamp = prediction.get("source_end_monotonic_ns")
+            age = (now - stamp) / 1e6 if type(stamp) is int else None
+            prediction["age_ms"] = age
+            if (age is None or age < 0 or age > 1000 or response["tracker"].get("display_stale")
+                    or not response.get("force") or response["force"].get("stale")):
+                prediction.update(valid=False, status="预测已过期", forecast_wrench=None,
+                                  comparison_ready=False, reason="实时源帧已过期，等待新的连续同步窗口")
+        elif response["analysis"].get("model_kind") == "spectral_gru":
             # Nine-peak fitting can lag the raw full-spectrum inference stream.
             # Each prediction is checked against its own last source timestamp.
             stamp = prediction.get("host_rx_monotonic_ns")
